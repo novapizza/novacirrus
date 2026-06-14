@@ -129,6 +129,8 @@ pub enum Phase {
     Multipart,
     Delete,
     Mkdir,
+    Rename,
+    Copy,
     Config,
     /// Raw protocol traffic forwarded from the protocol libraries
     /// (russh kex/cipher negotiation, suppaftp command/response lines, rustls).

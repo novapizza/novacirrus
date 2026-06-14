@@ -14,7 +14,6 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use uuid::Uuid;
 
 use crate::s3::{emit_transfer_error, ObjectEntry, TransferEvent};
 
@@ -98,12 +97,35 @@ impl Remote for SftpBackend {
         app: &AppHandle,
         remote_base: &str,
         files: &[(PathBuf, String)],
+        transfer_id: String,
     ) -> Result<usize> {
-        upload_dir(&self.sftp, app, remote_base, files).await
+        upload_dir(&self.sftp, app, remote_base, files, transfer_id).await
+    }
+
+    async fn exists(&self, path: &str, _is_dir: bool) -> Result<bool> {
+        Ok(self.sftp.metadata(path).await.is_ok())
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
         delete(&self.sftp, path).await
+    }
+
+    async fn delete_dir(&self, path: &str) -> Result<()> {
+        delete_dir(&self.sftp, path).await
+    }
+
+    async fn mkdir(&self, path: &str) -> Result<()> {
+        self.sftp
+            .create_dir(path)
+            .await
+            .map_err(|e| sftp_err(Phase::Mkdir, e))
+    }
+
+    async fn rename(&self, from: &str, to: &str, _is_dir: bool) -> Result<()> {
+        self.sftp
+            .rename(from.to_string(), to.to_string())
+            .await
+            .map_err(|e| sftp_err(Phase::Rename, e))
     }
 }
 
@@ -551,27 +573,57 @@ pub async fn upload_file(
 
 /// Upload every file under `files` (abs path, path relative to the upload root)
 /// into `remote_base`, reusing one session and creating remote dirs as needed.
+/// The whole folder is one transfer (`transfer_id`) with aggregate progress.
 pub async fn upload_dir(
     sftp: &SftpSession,
     app: &AppHandle,
     remote_base: &str,
     files: &[(PathBuf, String)],
+    transfer_id: String,
 ) -> Result<usize> {
-    let mut created: HashSet<String> = HashSet::new();
-    ensure_dir(sftp, &mut created, remote_base).await;
+    let res: Result<usize> = async {
+        let mut created: HashSet<String> = HashSet::new();
+        ensure_dir(sftp, &mut created, remote_base).await;
 
-    let mut count = 0;
-    for (abs, rel) in files {
-        let remote = join_remote(remote_base, rel);
-        if let Some((parent, _)) = remote.rsplit_once('/') {
-            if !parent.is_empty() {
-                ensure_dir(sftp, &mut created, parent).await;
+        let total: u64 = files
+            .iter()
+            .map(|(abs, _)| std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let name = remote_base.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or("folder").to_string();
+        let _ = app.emit(
+            "transfer",
+            TransferEvent::Start { id: transfer_id.clone(), name, total, direction: "up".into() },
+        );
+
+        let mut done_bytes: u64 = 0;
+        let mut count = 0;
+        for (abs, rel) in files {
+            let remote = join_remote(remote_base, rel);
+            if let Some((parent, _)) = remote.rsplit_once('/') {
+                if !parent.is_empty() {
+                    ensure_dir(sftp, &mut created, parent).await;
+                }
             }
+            let base_done = done_bytes;
+            let written = stream_upload(sftp, abs, &remote, |within| {
+                let _ = app.emit(
+                    "transfer",
+                    TransferEvent::Progress { id: transfer_id.clone(), transferred: base_done + within, total },
+                );
+            })
+            .await?;
+            done_bytes += written;
+            count += 1;
         }
-        put_file(sftp, app, abs, &remote, rel, Uuid::new_v4().to_string()).await?;
-        count += 1;
+        let _ = app.emit("transfer", TransferEvent::Done { id: transfer_id.clone() });
+        Ok(count)
     }
-    Ok(count)
+    .await;
+
+    if let Err(e) = &res {
+        emit_transfer_error(app, &transfer_id, e);
+    }
+    res
 }
 
 /// Create `dir` and all its ancestors (mkdir -p). Errors (e.g. "already exists")
@@ -609,9 +661,7 @@ async fn put_file(
     transfer_id: String,
 ) -> Result<()> {
     let res: Result<()> = async {
-        let meta = tokio::fs::metadata(src).await?;
-        let total = meta.len();
-
+        let total = tokio::fs::metadata(src).await?.len();
         let _ = app.emit(
             "transfer",
             TransferEvent::Start {
@@ -621,32 +671,13 @@ async fn put_file(
                 direction: "up".into(),
             },
         );
-
-        let mut local = File::open(src).await?;
-        let mut remote_file = sftp
-            .create(remote)
-            .await
-            .map_err(|e| sftp_err(Phase::Transfer, e))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut transferred: u64 = 0;
-        loop {
-            let n = local.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            remote_file.write_all(&buf[..n]).await?;
-            transferred += n as u64;
+        stream_upload(sftp, src, remote, |transferred| {
             let _ = app.emit(
                 "transfer",
-                TransferEvent::Progress {
-                    id: transfer_id.clone(),
-                    transferred,
-                    total,
-                },
+                TransferEvent::Progress { id: transfer_id.clone(), transferred, total },
             );
-        }
-        remote_file.flush().await?;
-        drop(remote_file);
+        })
+        .await?;
         let _ = app.emit("transfer", TransferEvent::Done { id: transfer_id.clone() });
         Ok(())
     }
@@ -656,6 +687,37 @@ async fn put_file(
         emit_transfer_error(app, &transfer_id, e);
     }
     res
+}
+
+/// Stream one local file to `remote`, invoking `on_progress(cumulative_bytes)`
+/// after each chunk. No transfer events — the caller owns start/done/error — so
+/// it composes for both single-file and aggregate folder uploads. Returns the
+/// number of bytes written.
+async fn stream_upload(
+    sftp: &SftpSession,
+    src: &Path,
+    remote: &str,
+    mut on_progress: impl FnMut(u64),
+) -> Result<u64> {
+    let mut local = File::open(src).await?;
+    let mut remote_file = sftp
+        .create(remote)
+        .await
+        .map_err(|e| sftp_err(Phase::Transfer, e))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut transferred: u64 = 0;
+    loop {
+        let n = local.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remote_file.write_all(&buf[..n]).await?;
+        transferred += n as u64;
+        on_progress(transferred);
+    }
+    remote_file.flush().await?;
+    drop(remote_file);
+    Ok(transferred)
 }
 
 pub async fn delete(sftp: &SftpSession, path: &str) -> Result<()> {
@@ -669,6 +731,50 @@ pub async fn delete(sftp: &SftpSession, path: &str) -> Result<()> {
             .map_err(|e| sftp_err(Phase::Delete, e))?;
     } else {
         sftp.remove_file(path)
+            .await
+            .map_err(|e| sftp_err(Phase::Delete, e))?;
+    }
+    Ok(())
+}
+
+/// Recursively delete a directory: enumerate the whole subtree, remove every
+/// file, then remove directories deepest-first (a dir must be empty before
+/// `remove_dir`). `remove_dir` is non-recursive in SFTP, so we do the walk.
+pub async fn delete_dir(sftp: &SftpSession, path: &str) -> Result<()> {
+    // (dir path, depth) frontier; `dirs` accumulates every directory found.
+    let mut stack: Vec<String> = vec![path.to_string()];
+    let mut dirs: Vec<String> = vec![path.to_string()];
+    let mut files: Vec<String> = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let entries = sftp
+            .read_dir(&dir)
+            .await
+            .map_err(|e| sftp_err(Phase::List, e))?;
+        for e in entries {
+            let name = e.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child = format!("{}/{}", dir.trim_end_matches('/'), name);
+            if e.metadata().is_dir() {
+                dirs.push(child.clone());
+                stack.push(child);
+            } else {
+                files.push(child);
+            }
+        }
+    }
+
+    for f in &files {
+        sftp.remove_file(f)
+            .await
+            .map_err(|e| sftp_err(Phase::Delete, e))?;
+    }
+    // Deepest paths first so children are gone before their parents.
+    dirs.sort_by(|a, b| b.len().cmp(&a.len()));
+    for d in &dirs {
+        sftp.remove_dir(d)
             .await
             .map_err(|e| sftp_err(Phase::Delete, e))?;
     }

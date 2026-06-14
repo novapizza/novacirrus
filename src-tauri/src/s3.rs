@@ -21,6 +21,7 @@ use std::path::Path;
 use tauri::{AppHandle, Emitter};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +53,8 @@ pub enum TransferEvent {
     Done { id: String },
     #[serde(rename = "error")]
     Error { id: String, error: AppError },
+    #[serde(rename = "canceled")]
+    Canceled { id: String },
 }
 
 /// Emit a structured error on the `transfer` channel so a failed transfer's
@@ -65,6 +68,13 @@ pub(crate) fn emit_transfer_error(app: &AppHandle, id: &str, e: &Error) {
             error: e.to_app(),
         },
     );
+}
+
+/// Mark a transfer as canceled (the user aborted it). Distinct from an error so
+/// the queue row reads "Canceled" rather than failing. Emitted by the command
+/// layer when a transfer task is aborted mid-flight.
+pub(crate) fn emit_transfer_canceled(app: &AppHandle, id: &str) {
+    let _ = app.emit("transfer", TransferEvent::Canceled { id: id.to_string() });
 }
 
 /// Project an AWS SDK error onto the [`AppError`] IR: pull the S3 error code and
@@ -257,12 +267,21 @@ impl Remote for S3Backend {
         app: &AppHandle,
         remote_base: &str,
         files: &[(PathBuf, String)],
+        transfer_id: String,
     ) -> Result<usize> {
         let (bucket, prefix) = split_s3_path(remote_base);
         if bucket.is_empty() {
             return Err(needs_bucket("S3 upload"));
         }
-        upload_dir(app, &self.c, &self.s, &bucket, &prefix, files).await
+        upload_dir(app, &self.c, &self.s, &bucket, &prefix, files, transfer_id).await
+    }
+
+    async fn exists(&self, path: &str, is_dir: bool) -> Result<bool> {
+        let (bucket, key) = split_s3_path(path);
+        if bucket.is_empty() || key.is_empty() {
+            return Ok(false);
+        }
+        object_exists(&self.c, &self.s, &bucket, &key, is_dir).await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -271,6 +290,36 @@ impl Remote for S3Backend {
             return Err(needs_bucket("S3 delete"));
         }
         delete_object(&self.c, &self.s, &bucket, &key).await
+    }
+
+    async fn delete_dir(&self, path: &str) -> Result<()> {
+        let (bucket, prefix) = split_s3_path(path);
+        if bucket.is_empty() {
+            return Err(needs_bucket("S3 delete"));
+        }
+        delete_prefix(&self.c, &self.s, &bucket, &prefix).await
+    }
+
+    async fn mkdir(&self, path: &str) -> Result<()> {
+        let (bucket, key) = split_s3_path(path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err(needs_bucket("New folder"));
+        }
+        mkdir(&self.c, &self.s, &bucket, &key).await
+    }
+
+    async fn rename(&self, from: &str, to: &str, is_dir: bool) -> Result<()> {
+        copy_path(&self.c, &self.s, from, to, is_dir).await?;
+        // Move = copy then remove the source; only delete once the copy succeeded.
+        if is_dir {
+            self.delete_dir(from).await
+        } else {
+            self.delete(from).await
+        }
+    }
+
+    async fn copy(&self, from: &str, to: &str, is_dir: bool) -> Result<()> {
+        copy_path(&self.c, &self.s, from, to, is_dir).await
     }
 }
 
@@ -498,6 +547,42 @@ pub async fn search_objects(
     Ok(out)
 }
 
+/// Whether an object (`is_dir == false`) or any object under a `key/` prefix
+/// (`is_dir == true`) exists. Used by the conflict-handling pre-flight before an
+/// upload. A clean 404 is reported as `false`; other failures propagate.
+pub async fn object_exists(
+    c: &Connection,
+    s: &ConnectionSecret,
+    bucket: &str,
+    key: &str,
+    is_dir: bool,
+) -> Result<bool> {
+    let client = make_client(c, s).await?;
+    if is_dir {
+        let norm = if key.ends_with('/') { key.to_string() } else { format!("{key}/") };
+        let resp = client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(&norm)
+            .max_keys(1)
+            .send()
+            .await
+            .map_err(|e| classify_s3(c.kind, Phase::Stat, &e))?;
+        return Ok(!resp.contents().is_empty() || !resp.common_prefixes().is_empty());
+    }
+    match client.head_object().bucket(bucket).key(key).send().await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            // A genuine "missing" is a 404; anything else is a real error.
+            if e.raw_response().map(|r| r.status().as_u16()) == Some(404) {
+                Ok(false)
+            } else {
+                Err(classify_s3(c.kind, Phase::Stat, &e))
+            }
+        }
+    }
+}
+
 pub async fn delete_object(
     c: &Connection,
     s: &ConnectionSecret,
@@ -512,6 +597,182 @@ pub async fn delete_object(
         .send()
         .await
         .map_err(|e| classify_s3(c.kind, Phase::Delete, &e))?;
+    Ok(())
+}
+
+/// Create an empty folder by writing a zero-byte `key/` marker object. The
+/// trailing slash is what makes `list_objects` (delimiter='/') surface it as a
+/// virtual folder; navigating into it skips the marker (it equals the prefix).
+pub async fn mkdir(
+    c: &Connection,
+    s: &ConnectionSecret,
+    bucket: &str,
+    key: &str,
+) -> Result<()> {
+    let client = make_client(c, s).await?;
+    let marker = if key.ends_with('/') { key.to_string() } else { format!("{key}/") };
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(&marker)
+        .body(ByteStream::from_static(b""))
+        .send()
+        .await
+        .map_err(|e| classify_s3(c.kind, Phase::Mkdir, &e))?;
+    Ok(())
+}
+
+/// Every object key under `prefix` (no delimiter — full subtree), paginated.
+/// Includes the `prefix/` folder-marker object if one exists.
+async fn list_all_keys(
+    client: &Client,
+    connector: ConnectionKind,
+    bucket: &str,
+    prefix: &str,
+) -> Result<Vec<String>> {
+    let norm = if prefix.is_empty() || prefix.ends_with('/') {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/")
+    };
+    let mut keys = Vec::new();
+    let mut continuation: Option<String> = None;
+    loop {
+        let mut req = client.list_objects_v2().bucket(bucket).prefix(&norm);
+        if let Some(t) = continuation.as_ref() {
+            req = req.continuation_token(t);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| classify_s3(connector, Phase::List, &e))?;
+        for obj in resp.contents() {
+            if let Some(k) = obj.key() {
+                keys.push(k.to_string());
+            }
+        }
+        match resp.next_continuation_token() {
+            Some(t) if resp.is_truncated().unwrap_or(false) => continuation = Some(t.to_string()),
+            _ => break,
+        }
+    }
+    Ok(keys)
+}
+
+/// URL-encode an object key for the `x-amz-copy-source` header, preserving '/'
+/// path separators (which must stay literal). Required so keys with spaces or
+/// other reserved characters copy correctly.
+fn encode_copy_source(bucket: &str, key: &str) -> String {
+    let mut out = String::with_capacity(bucket.len() + key.len() + 1);
+    out.push_str(bucket);
+    out.push('/');
+    for b in key.bytes() {
+        match b {
+            b'/' | b'-' | b'_' | b'.' | b'~'
+            | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Server-side copy of a single object (`CopyObject`). Up to S3's 5 GB
+/// single-copy limit; larger objects would need multipart copy (not yet wired).
+async fn copy_object(
+    client: &Client,
+    connector: ConnectionKind,
+    bucket: &str,
+    from_key: &str,
+    to_key: &str,
+) -> Result<()> {
+    client
+        .copy_object()
+        .bucket(bucket)
+        .copy_source(encode_copy_source(bucket, from_key))
+        .key(to_key)
+        .send()
+        .await
+        .map_err(|e| classify_s3(connector, Phase::Copy, &e))?;
+    Ok(())
+}
+
+/// Copy a file or whole folder (prefix) from one path to another. For a folder,
+/// every key under `from/` is copied to `to/<relative>`. Both paths are
+/// "bucket/key"; copy stays within the connection's single bucket.
+pub async fn copy_path(
+    c: &Connection,
+    s: &ConnectionSecret,
+    from: &str,
+    to: &str,
+    is_dir: bool,
+) -> Result<()> {
+    let (from_bucket, from_key) = split_s3_path(from);
+    let (to_bucket, to_key) = split_s3_path(to);
+    if from_bucket.is_empty() || to_bucket.is_empty() {
+        return Err(needs_bucket("S3 copy"));
+    }
+    if from_bucket != to_bucket {
+        return Err(Error::App(
+            AppError::new(
+                ErrorCategory::Client,
+                "Copy across buckets is not supported yet",
+            )
+            .connector(c.kind)
+            .phase(Phase::Copy),
+        ));
+    }
+    let client = make_client(c, s).await?;
+    if !is_dir {
+        return copy_object(&client, c.kind, &from_bucket, &from_key, &to_key).await;
+    }
+    let from_prefix = from_key.trim_end_matches('/');
+    let to_prefix = to_key.trim_end_matches('/');
+    let keys = list_all_keys(&client, c.kind, &from_bucket, from_prefix).await?;
+    for key in keys {
+        let rel = key.strip_prefix(from_prefix).unwrap_or(&key);
+        let dest = format!("{to_prefix}{rel}");
+        copy_object(&client, c.kind, &from_bucket, &key, &dest).await?;
+    }
+    Ok(())
+}
+
+/// Recursively delete everything under `prefix` (the folder marker included),
+/// batching up to 1000 keys per `DeleteObjects` request.
+pub async fn delete_prefix(
+    c: &Connection,
+    s: &ConnectionSecret,
+    bucket: &str,
+    prefix: &str,
+) -> Result<()> {
+    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+    let client = make_client(c, s).await?;
+    let keys = list_all_keys(&client, c.kind, bucket, prefix).await?;
+    for chunk in keys.chunks(1000) {
+        let ids: Vec<ObjectIdentifier> = chunk
+            .iter()
+            .filter_map(|k| ObjectIdentifier::builder().key(k).build().ok())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let delete = Delete::builder()
+            .set_objects(Some(ids))
+            .build()
+            .map_err(|e| {
+                Error::App(
+                    AppError::new(ErrorCategory::Client, format!("Bad delete request: {e}"))
+                        .connector(c.kind)
+                        .phase(Phase::Delete),
+                )
+            })?;
+        client
+            .delete_objects()
+            .bucket(bucket)
+            .delete(delete)
+            .send()
+            .await
+            .map_err(|e| classify_s3(c.kind, Phase::Delete, &e))?;
+    }
     Ok(())
 }
 
@@ -613,7 +874,9 @@ pub async fn upload(
 }
 
 /// Upload every file under `files` (abs path, key relative to the upload root)
-/// into `prefix`, reusing a single client. S3 needs no directory creation.
+/// into `prefix`, reusing a single client. S3 needs no directory creation. The
+/// whole folder is reported as a single transfer (`transfer_id`) with aggregate
+/// progress, so the queue shows one row that ticks up across all the files.
 pub async fn upload_dir(
     app: &AppHandle,
     c: &Connection,
@@ -621,18 +884,65 @@ pub async fn upload_dir(
     bucket: &str,
     prefix: &str,
     files: &[(std::path::PathBuf, String)],
+    transfer_id: String,
 ) -> Result<usize> {
-    let client = make_client(c, s).await?;
     let connector: ConnectionKind = c.kind;
-    let base = prefix.trim_end_matches('/');
-    let mut count = 0;
-    for (abs, rel) in files {
-        let key = if base.is_empty() { rel.clone() } else { format!("{base}/{rel}") };
-        let id = Uuid::new_v4().to_string();
-        put_file(&client, app, connector, bucket, &key, abs, rel, id).await?;
-        count += 1;
+    let res: Result<usize> = async {
+        let client = make_client(c, s).await?;
+        let base = prefix.trim_end_matches('/');
+
+        // Sum the byte total up front so the aggregate progress bar is accurate.
+        let total: u64 = files
+            .iter()
+            .map(|(abs, _)| std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let name = display_dir_name(prefix);
+        let _ = app.emit(
+            "transfer",
+            TransferEvent::Start { id: transfer_id.clone(), name, total, direction: "up".into() },
+        );
+
+        let mut done_bytes: u64 = 0;
+        let mut count = 0;
+        for (abs, rel) in files {
+            let key = if base.is_empty() { rel.clone() } else { format!("{base}/{rel}") };
+            let file_total = tokio::fs::metadata(abs).await.map(|m| m.len()).unwrap_or(0);
+            let base_done = done_bytes;
+            let mut on_progress = |within: u64| {
+                let _ = app.emit(
+                    "transfer",
+                    TransferEvent::Progress { id: transfer_id.clone(), transferred: base_done + within, total },
+                );
+            };
+            if file_total < MULTIPART_THRESHOLD {
+                put_small(&client, connector, bucket, &key, abs).await?;
+                on_progress(file_total);
+            } else {
+                put_multipart(&client, connector, bucket, &key, abs, file_total, &mut on_progress).await?;
+            }
+            done_bytes += file_total;
+            count += 1;
+        }
+        let _ = app.emit("transfer", TransferEvent::Done { id: transfer_id.clone() });
+        Ok(count)
     }
-    Ok(count)
+    .await;
+
+    if let Err(e) = &res {
+        emit_transfer_error(app, &transfer_id, e);
+    }
+    res
+}
+
+/// Display name for a folder transfer: the last path segment of the remote base,
+/// or "folder" at the bucket root.
+fn display_dir_name(prefix: &str) -> String {
+    let trimmed = prefix.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("folder")
+        .to_string()
 }
 
 const MIB: u64 = 1024 * 1024;

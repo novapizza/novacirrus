@@ -74,6 +74,12 @@ pub fn list(path: &str, show_hidden: bool) -> Result<Vec<LocalEntry>> {
     Ok(out)
 }
 
+/// Whether a local path already exists (file or directory). Used by the download
+/// conflict pre-flight.
+pub fn exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
 pub fn parent(path: &str) -> Result<String> {
     let p = Path::new(path);
     Ok(p.parent()

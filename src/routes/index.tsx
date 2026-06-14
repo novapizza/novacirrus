@@ -12,13 +12,16 @@ import { ConnectSheet } from "@/components/cirrus/ConnectSheet";
 import { WindowFrame } from "@/components/cirrus/WindowFrame";
 import { VHandle, HHandle } from "@/components/cirrus/Resize";
 import { ConfirmDialog } from "@/components/cirrus/ConfirmDialog";
+import { PromptDialog } from "@/components/cirrus/PromptDialog";
+import { ConflictDialog, type ConflictChoice, type ConflictResolution } from "@/components/cirrus/ConflictDialog";
 import { ContextMenu } from "@/components/cirrus/ContextMenu";
 import { SettingsSheet, useSettings } from "@/components/cirrus/SettingsSheet";
-import { FileUp, FolderUp, Plug, Unplug } from "lucide-react";
+import { FileUp, FolderPlus, FolderUp, Plug, Unplug } from "lucide-react";
 import type { FileNode } from "@/lib/cirrus/types";
 import { useConnections } from "@/hooks/use-connections";
 import { useShortcuts } from "@/hooks/use-shortcut";
 import { api } from "@/lib/cirrus/ipc";
+import { enqueueTransfers, onTransferSettled, type NewTransferJob } from "@/lib/cirrus/transfers";
 import { errText } from "@/lib/cirrus/errors";
 import { toast } from "@/lib/cirrus/toast";
 import {
@@ -53,6 +56,17 @@ function Index() {
     message?: string;
     onConfirm: () => void;
   } | null>(null);
+  const [prompt, setPrompt] = useState<{
+    title: string;
+    label?: string;
+    initialValue?: string;
+    placeholder?: string;
+    confirmLabel?: string;
+    selectTo?: number;
+    onSubmit: (value: string) => void;
+  } | null>(null);
+  const [conflict, setConflict] = useState<{ name: string; where: string; remaining: number } | null>(null);
+  const conflictResolver = useRef<((r: ConflictResolution) => void) | null>(null);
   const [focusedSide, setFocusedSide] = useState<Side>("local");
   const [settings, setSet] = useSettings();
 
@@ -187,6 +201,23 @@ function Index() {
     refreshRemote();
   }, [refreshRemote]);
 
+  // Refresh the affected pane once transfers land. Debounced so a burst of
+  // completions triggers a single reload rather than one per file.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const un = onTransferSettled((t) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (t.direction === "up") refreshRemote();
+        else refreshLocal();
+      }, 300);
+    });
+    return () => {
+      un();
+      clearTimeout(timer);
+    };
+  }, [refreshLocal, refreshRemote]);
+
   // --- Local navigation ---
   const localPath = useMemo(() => splitLocalPath(localCwd), [localCwd]);
   const onLocalNavigate = (_seg: string, index: number) => {
@@ -256,53 +287,86 @@ function Index() {
   }, [active, remotePath, searchQuery]);
 
   // --- Actions ---
+
+  // Prompt for one conflict and resolve when the dialog reports the choice.
+  const askConflict = useCallback(
+    (name: string, where: string, remaining: number): Promise<ConflictResolution> =>
+      new Promise((resolve) => {
+        conflictResolver.current = (r) => {
+          setConflict(null);
+          conflictResolver.current = null;
+          resolve(r);
+        };
+        setConflict({ name, where, remaining });
+      }),
+    [],
+  );
+
+  // Pre-flight: for every candidate whose target already exists, ask the user
+  // (or apply a remembered choice) and turn it into the final job — replacing,
+  // renaming for keep-both, or dropping for skip. Conflict-free jobs pass through.
+  const resolveConflicts = useCallback(
+    async (cands: Candidate[], where: string): Promise<NewTransferJob[]> => {
+      const out: NewTransferJob[] = cands.filter((c) => !c.exists).map((c) => c.job);
+      const conflicts = cands.filter((c) => c.exists);
+      let applyAll: ConflictChoice | null = null;
+      for (let i = 0; i < conflicts.length; i++) {
+        const c = conflicts[i];
+        let choice: ConflictChoice | null = applyAll;
+        if (!choice) {
+          const r = await askConflict(c.job.name, where, conflicts.length - i - 1);
+          choice = r.choice;
+          if (r.applyToAll) applyAll = choice;
+        }
+        if (choice === "skip") continue;
+        out.push(choice === "replace" ? c.job : keepBothJob(c.job, c.isDir));
+      }
+      return out;
+    },
+    [askConflict],
+  );
+
   const uploadFiles = async (fs: FileNode[]) => {
     if (!active) {
       toast.error("No connection", "Pick a connection first.");
       return;
     }
     const sep = localCwd.includes("\\") ? "\\" : "/";
-    let count = 0;
-    // Files and folders both go through remoteUpload — the backend detects a
-    // directory source and uploads it recursively (creating remote dirs).
+    const serial = !active.caps?.multipart;
+    const cands: Candidate[] = [];
     for (const f of fs) {
       const src = `${localCwd.replace(/[/\\]+$/, "")}${sep}${f.name}`;
-      const target = joinRemoteSegment(active, remotePath, f.name);
-      try {
-        await api.remoteUpload(active.id, src, target);
-        count++;
-      } catch (e) {
-        toast.error(`Upload failed: ${f.name}`, errText(e));
-      }
+      const dest = joinRemoteSegment(active, remotePath, f.name);
+      const isDir = f.kind === "folder";
+      cands.push({
+        job: { connectionId: active.id, direction: "up", src, dest, name: f.name, serial },
+        isDir,
+        exists: await existsRemote(active.id, dest, isDir),
+      });
     }
-    if (count > 0) {
-      toast.success(`Uploaded ${count} item${count > 1 ? "s" : ""}`);
-      refreshRemote();
-    }
+    queue(await resolveConflicts(cands, "the remote folder"));
   };
 
-  // Upload arbitrary local files (from a picker) into the active remote folder.
-  const uploadPaths = async (srcPaths: string[]) => {
+  // Upload arbitrary local files/folders (from a picker) into the active remote
+  // folder. `directory` is what the picker offered, so we know how to probe.
+  const uploadPaths = async (srcPaths: string[], directory: boolean) => {
     if (!active) {
       toast.error("No connection", "Pick a connection first.");
       return;
     }
-    let count = 0;
+    const serial = !active.caps?.multipart;
+    const cands: Candidate[] = [];
     for (const src of srcPaths) {
       const name = src.split(/[\\/]/).filter(Boolean).pop();
       if (!name) continue;
-      const target = joinRemoteSegment(active, remotePath, name);
-      try {
-        await api.remoteUpload(active.id, src, target);
-        count++;
-      } catch (e) {
-        toast.error(`Upload failed: ${name}`, errText(e));
-      }
+      const dest = joinRemoteSegment(active, remotePath, name);
+      cands.push({
+        job: { connectionId: active.id, direction: "up", src, dest, name, serial },
+        isDir: directory,
+        exists: await existsRemote(active.id, dest, directory),
+      });
     }
-    if (count > 0) {
-      toast.success(`Uploaded ${count} item${count > 1 ? "s" : ""}`);
-      refreshRemote();
-    }
+    queue(await resolveConflicts(cands, "the remote folder"));
   };
 
   // Top-bar Upload button: open a small menu to choose files or a folder, since
@@ -319,26 +383,23 @@ function Index() {
     setUploadMenu(null);
     const picked = await openDialog({ directory, multiple: true });
     if (!picked) return;
-    await uploadPaths(Array.isArray(picked) ? picked : [picked]);
+    await uploadPaths(Array.isArray(picked) ? picked : [picked], directory);
   };
 
   const downloadFiles = async (fs: FileNode[]) => {
     if (!active) return;
     const files = fs.filter((f) => f.kind === "file");
     if (files.length === 0) return;
+    const serial = !active.caps?.multipart;
 
     let baseDir = settings.defaultDownloadDir;
+    // Single file with no default dir: the native Save dialog picks the exact
+    // path (and confirms overwrite itself), so no separate conflict pre-flight.
     if (files.length === 1 && !baseDir) {
       const dest = await saveDialog({ defaultPath: baseName(files[0].name) });
       if (!dest) return;
-      const remote = joinRemoteSegment(active, remotePath, files[0].name);
-      try {
-        await api.remoteDownload(active.id, remote, dest);
-        toast.success("Downloaded", files[0].name);
-        refreshLocal();
-      } catch (e) {
-        toast.error("Download failed", errText(e));
-      }
+      const src = joinRemoteSegment(active, remotePath, files[0].name);
+      queue([{ connectionId: active.id, direction: "down", src, dest, name: files[0].name, serial }]);
       return;
     }
     if (!baseDir) {
@@ -347,21 +408,17 @@ function Index() {
       baseDir = picked;
     }
     const dirSep = baseDir.includes("\\") ? "\\" : "/";
-    let count = 0;
+    const cands: Candidate[] = [];
     for (const f of files) {
-      const remote = joinRemoteSegment(active, remotePath, f.name);
+      const src = joinRemoteSegment(active, remotePath, f.name);
       const dest = `${baseDir.replace(/[/\\]+$/, "")}${dirSep}${baseName(f.name)}`;
-      try {
-        await api.remoteDownload(active.id, remote, dest);
-        count++;
-      } catch (e) {
-        toast.error(`Download failed: ${f.name}`, errText(e));
-      }
+      cands.push({
+        job: { connectionId: active.id, direction: "down", src, dest, name: f.name, serial },
+        isDir: false,
+        exists: await existsLocal(dest),
+      });
     }
-    if (count > 0) {
-      toast.success(`Downloaded ${count} items`, `to ${baseDir}`);
-      refreshLocal();
-    }
+    queue(await resolveConflicts(cands, "this folder"));
   };
 
   const deleteRemote = (fs: FileNode[]) => {
@@ -372,32 +429,85 @@ function Index() {
       onConfirm: async () => {
         setConfirm(null);
         let count = 0;
-        let skippedFolders = 0;
         for (const f of fs) {
-          // Skip folders on virtual-bucket backends (S3 folders aren't real and
-          // would need recursive delete); SFTP/FTP delete handles single dirs.
-          if (f.kind === "folder" && active.caps?.virtualBuckets) {
-            skippedFolders++;
-            continue;
-          }
           const target = joinRemoteSegment(active, remotePath, f.name);
           try {
-            await api.remoteDelete(active.id, target);
+            // Folders delete recursively (S3 batch-deletes the prefix; SFTP/FTP
+            // walk the tree); files use the single-object delete.
+            if (f.kind === "folder") await api.remoteDeleteDir(active.id, target);
+            else await api.remoteDelete(active.id, target);
             count++;
           } catch (e) {
             toast.error(`Delete failed: ${f.name}`, errText(e));
           }
         }
         if (count > 0) toast.success(`Deleted ${count} item${count > 1 ? "s" : ""}`);
-        if (skippedFolders > 0) {
-          toast.info(
-            `Skipped ${skippedFolders} folder${skippedFolders > 1 ? "s" : ""}`,
-            "Deleting S3 folders isn't supported yet — delete their contents first.",
-          );
-        }
         refreshRemote();
       },
     });
+  };
+
+  // Create a new folder under the current remote path.
+  const newRemoteFolder = () => {
+    if (!active) {
+      toast.error("No connection", "Pick a connection first.");
+      return;
+    }
+    setPrompt({
+      title: "New folder",
+      placeholder: "Folder name",
+      confirmLabel: "Create",
+      onSubmit: async (name) => {
+        setPrompt(null);
+        const target = joinRemoteSegment(active, remotePath, name);
+        try {
+          await api.remoteMkdir(active.id, target);
+          toast.success("Folder created", name);
+          refreshRemote();
+        } catch (e) {
+          toast.error("Couldn’t create folder", errText(e));
+        }
+      },
+    });
+  };
+
+  const renameRemote = (f: FileNode) => {
+    if (!active) return;
+    const isDir = f.kind === "folder";
+    setPrompt({
+      title: `Rename ${isDir ? "folder" : "file"}`,
+      initialValue: f.name,
+      selectTo: stemLength(f),
+      confirmLabel: "Rename",
+      onSubmit: async (newName) => {
+        setPrompt(null);
+        if (newName === f.name) return;
+        const from = joinRemoteSegment(active, remotePath, f.name);
+        const to = joinRemoteSegment(active, remotePath, newName);
+        try {
+          await api.remoteRename(active.id, from, to, isDir);
+          toast.success("Renamed", newName);
+          refreshRemote();
+        } catch (e) {
+          toast.error("Rename failed", errText(e));
+        }
+      },
+    });
+  };
+
+  const duplicateRemote = async (f: FileNode) => {
+    if (!active) return;
+    const isDir = f.kind === "folder";
+    const dupName = duplicateName(f.name, isDir);
+    const from = joinRemoteSegment(active, remotePath, f.name);
+    const to = joinRemoteSegment(active, remotePath, dupName);
+    try {
+      await api.remoteCopy(active.id, from, to, isDir);
+      toast.success("Duplicated", dupName);
+      refreshRemote();
+    } catch (e) {
+      toast.error("Duplicate failed", errText(e));
+    }
   };
 
   const copyRemotePath = async (f: FileNode) => {
@@ -459,6 +569,12 @@ function Index() {
     : active
       ? remoteDescription(active, remotePath)
       : "No connection selected";
+  // At an S3 connection's top level the rows are buckets, not objects — folder
+  // ops (new folder / rename / duplicate) don't apply there. Also suppressed in
+  // recursive-search mode, where row names are relative paths, not in-folder names.
+  const atBucketRoot = !!active?.caps?.virtualBuckets && !remotePath;
+  const canFolderOps = !!active && !atBucketRoot && !remoteSearch;
+
   const localEmpty = focusedSide === "local" && searchQuery.trim() ? "No matches." : undefined;
   const remoteEmpty = !active
     ? "Add or pick a connection from the sidebar."
@@ -549,7 +665,22 @@ function Index() {
                     onAction={downloadFiles}
                     onDelete={deleteRemote}
                     onCopyPath={copyRemotePath}
+                    onRename={canFolderOps ? renameRemote : undefined}
+                    onDuplicate={canFolderOps ? duplicateRemote : undefined}
+                    canDuplicate={!!active?.caps?.serverSideCopy}
                     emptyMessage={remoteEmpty}
+                    rightHeaderSlot={
+                      canFolderOps ? (
+                        <button
+                          onClick={newRemoteFolder}
+                          title="New folder"
+                          aria-label="New folder"
+                          className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+                        >
+                          <FolderPlus className="h-3.5 w-3.5" />
+                        </button>
+                      ) : undefined
+                    }
                   />
                 </Panel>
               </PanelGroup>
@@ -592,6 +723,26 @@ function Index() {
         danger
         onConfirm={() => confirm?.onConfirm()}
         onCancel={() => setConfirm(null)}
+      />
+
+      <PromptDialog
+        open={!!prompt}
+        title={prompt?.title ?? ""}
+        label={prompt?.label}
+        initialValue={prompt?.initialValue}
+        placeholder={prompt?.placeholder}
+        confirmLabel={prompt?.confirmLabel}
+        selectTo={prompt?.selectTo}
+        onConfirm={(v) => prompt?.onSubmit(v)}
+        onCancel={() => setPrompt(null)}
+      />
+
+      <ConflictDialog
+        open={!!conflict}
+        name={conflict?.name ?? ""}
+        where={conflict?.where ?? ""}
+        remaining={conflict?.remaining ?? 0}
+        onResolve={(r) => conflictResolver.current?.(r)}
       />
 
       <ContextMenu
@@ -662,6 +813,71 @@ function filterByName(list: FileNode[], query: string): FileNode[] {
 /** Last path segment, for both "/" and "\" separators. */
 function baseName(p: string): string {
   return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+}
+
+/** Length of a file's stem (name minus extension) so Rename pre-selects just
+ *  the part the user usually wants to change. Folders select the whole name. */
+function stemLength(f: FileNode): number {
+  if (f.kind === "folder") return f.name.length;
+  const dot = f.name.lastIndexOf(".");
+  return dot > 0 ? dot : f.name.length;
+}
+
+/** "foo.txt" → "foo copy.txt"; "bar" → "bar copy". */
+function duplicateName(name: string, isDir: boolean): string {
+  if (!isDir) {
+    const dot = name.lastIndexOf(".");
+    if (dot > 0) return `${name.slice(0, dot)} copy${name.slice(dot)}`;
+  }
+  return `${name} copy`;
+}
+
+// ----- Transfer queuing + conflict handling -----
+
+/** A candidate transfer plus whether its target already exists, fed to the
+ *  conflict pre-flight. */
+type Candidate = { job: NewTransferJob; isDir: boolean; exists: boolean };
+
+/** Enqueue jobs (if any) and surface a short confirmation. */
+function queue(jobs: NewTransferJob[]) {
+  if (jobs.length === 0) return;
+  enqueueTransfers(jobs);
+  toast.info(`Queued ${jobs.length} transfer${jobs.length > 1 ? "s" : ""}`);
+}
+
+/** Best-effort remote existence probe; a probe failure means "don't block". */
+async function existsRemote(connectionId: string, path: string, isDir: boolean): Promise<boolean> {
+  try {
+    return await api.remoteExists(connectionId, path, isDir);
+  } catch {
+    return false;
+  }
+}
+
+async function existsLocal(path: string): Promise<boolean> {
+  try {
+    return await api.fsExists(path);
+  } catch {
+    return false;
+  }
+}
+
+/** Rebuild a job for "keep both" — rename the target's last segment so the
+ *  existing item is left untouched. */
+function keepBothJob(job: NewTransferJob, isDir: boolean): NewTransferJob {
+  const newName = keepBothName(job.name, isDir);
+  const idx = Math.max(job.dest.lastIndexOf("/"), job.dest.lastIndexOf("\\"));
+  const newDest = idx >= 0 ? `${job.dest.slice(0, idx + 1)}${newName}` : newName;
+  return { ...job, dest: newDest, name: newName };
+}
+
+/** "foo.txt" → "foo 2.txt"; "bar" → "bar 2". */
+function keepBothName(name: string, isDir: boolean): string {
+  if (!isDir) {
+    const dot = name.lastIndexOf(".");
+    if (dot > 0) return `${name.slice(0, dot)} 2${name.slice(dot)}`;
+  }
+  return `${name} 2`;
 }
 
 // ----- Path helpers (local) -----

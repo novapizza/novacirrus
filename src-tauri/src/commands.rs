@@ -1,16 +1,23 @@
-use crate::connections::{Connection, ConnectionSecret, Store};
+use crate::connections::{Connection, ConnectionKind, ConnectionSecret, Store};
 use crate::error::{Error, Result};
 use crate::localfs::{self, LocalEntry};
 use crate::logging::{log_error, LogBuilder};
 use crate::remote::{self, Caps, Remote};
-use crate::s3;
+use crate::s3::{self, emit_transfer_canceled};
 use crate::session::SessionPool;
 use crate::taxonomy::{Level, Phase};
+use crate::transfers::Transfers;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
-use uuid::Uuid;
+
+/// Stateful backends keep one live control connection; aborting a transfer
+/// mid-stream leaves it unusable, so a canceled transfer evicts the session and
+/// the next operation reconnects. S3 is stateless, so there is nothing to evict.
+fn is_stateful(c: &Connection) -> bool {
+    matches!(c.kind, ConnectionKind::Sftp | ConnectionKind::Ftp | ConnectionKind::Ftps)
+}
 
 /// A connection plus its capability profile, as the frontend sees it. `caps` is
 /// derived (not persisted) so the UI can key behavior off capabilities instead
@@ -250,17 +257,20 @@ pub async fn remote_search(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri injects State params; the rest are the args.
 pub async fn remote_download(
     app: AppHandle,
     store: State<'_, Arc<Store>>,
     pool: State<'_, Arc<SessionPool>>,
+    transfers: State<'_, Arc<Transfers>>,
     connection_id: String,
     path: String,
     dest: String,
+    transfer_id: String,
 ) -> Result<String> {
     let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
     let s = store.read_secret(&connection_id)?;
-    let id = Uuid::new_v4().to_string();
+    let id = transfer_id;
     LogBuilder::new(Level::Info, "transfer")
         .connector(c.kind)
         .phase(Phase::Transfer)
@@ -268,8 +278,17 @@ pub async fn remote_download(
         .message(format!("Download {}", display_path(&path)))
         .emit(&app);
     let backend = resolve_backend(&app, &pool, &c, &s).await?;
-    match backend.download(&app, &path, PathBuf::from(dest).as_path(), id.clone()).await {
-        Ok(()) => {
+    let dest_path = PathBuf::from(dest);
+    // Race the transfer against a cancel signal; a fired signal drops the
+    // transfer future at its next await point.
+    let cancel = transfers.register(&id);
+    let outcome = tokio::select! {
+        res = backend.download(&app, &path, dest_path.as_path(), id.clone()) => Some(res),
+        _ = cancel => None,
+    };
+    transfers.finish(&id);
+    match outcome {
+        Some(Ok(())) => {
             LogBuilder::new(Level::Info, "transfer")
                 .connector(c.kind)
                 .phase(Phase::Transfer)
@@ -278,26 +297,33 @@ pub async fn remote_download(
                 .emit(&app);
             Ok(id)
         }
-        Err(e) => {
+        Some(Err(e)) => {
             pool.note_op_error(&app, &connection_id, &e).await;
             log_error(&app, "transfer", Some(&c.name), "Download failed", &e);
             Err(e)
+        }
+        None => {
+            on_cancel(&app, &pool, &c, &connection_id, &id, "Download").await;
+            Ok(id)
         }
     }
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri injects State params; the rest are the args.
 pub async fn remote_upload(
     app: AppHandle,
     store: State<'_, Arc<Store>>,
     pool: State<'_, Arc<SessionPool>>,
+    transfers: State<'_, Arc<Transfers>>,
     connection_id: String,
     src: String,
     path: String,
+    transfer_id: String,
 ) -> Result<String> {
     let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
     let s = store.read_secret(&connection_id)?;
-    let id = Uuid::new_v4().to_string();
+    let id = transfer_id;
     let name = display_path(&src);
     LogBuilder::new(Level::Info, "transfer")
         .connector(c.kind)
@@ -306,8 +332,15 @@ pub async fn remote_upload(
         .message(format!("Upload {name}"))
         .emit(&app);
     let backend = resolve_backend(&app, &pool, &c, &s).await?;
-    match remote::upload(backend.as_ref(), &app, PathBuf::from(&src).as_path(), &path, id.clone()).await {
-        Ok(()) => {
+    let src_path = PathBuf::from(&src);
+    let cancel = transfers.register(&id);
+    let outcome = tokio::select! {
+        res = remote::upload(backend.as_ref(), &app, src_path.as_path(), &path, id.clone()) => Some(res),
+        _ = cancel => None,
+    };
+    transfers.finish(&id);
+    match outcome {
+        Some(Ok(())) => {
             LogBuilder::new(Level::Info, "transfer")
                 .connector(c.kind)
                 .phase(Phase::Transfer)
@@ -316,9 +349,67 @@ pub async fn remote_upload(
                 .emit(&app);
             Ok(id)
         }
-        Err(e) => {
+        Some(Err(e)) => {
             pool.note_op_error(&app, &connection_id, &e).await;
             log_error(&app, "transfer", Some(&c.name), "Upload failed", &e);
+            Err(e)
+        }
+        None => {
+            on_cancel(&app, &pool, &c, &connection_id, &id, "Upload").await;
+            Ok(id)
+        }
+    }
+}
+
+/// Shared cancel cleanup: tell the UI the transfer was canceled (not failed),
+/// and evict a stateful session whose stream the abort left half-finished.
+async fn on_cancel(
+    app: &AppHandle,
+    pool: &SessionPool,
+    c: &Connection,
+    connection_id: &str,
+    id: &str,
+    verb: &str,
+) {
+    emit_transfer_canceled(app, id);
+    if is_stateful(c) {
+        pool.evict(connection_id).await;
+    }
+    LogBuilder::new(Level::Info, "transfer")
+        .connector(c.kind)
+        .phase(Phase::Transfer)
+        .connection(Some(&c.name))
+        .message(format!("{verb} canceled"))
+        .emit(app);
+}
+
+/// Request cancellation of an in-flight transfer by its id. Returns whether a
+/// matching live transfer was found (a no-op if it already finished).
+#[tauri::command]
+pub async fn cancel_transfer(
+    transfers: State<'_, Arc<Transfers>>,
+    transfer_id: String,
+) -> Result<bool> {
+    Ok(transfers.cancel(&transfer_id))
+}
+
+/// Whether a remote path already exists — the upload conflict pre-flight.
+#[tauri::command]
+pub async fn remote_exists(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+    pool: State<'_, Arc<SessionPool>>,
+    connection_id: String,
+    path: String,
+    is_dir: bool,
+) -> Result<bool> {
+    let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
+    let s = store.read_secret(&connection_id)?;
+    let backend = resolve_backend(&app, &pool, &c, &s).await?;
+    match backend.exists(&path, is_dir).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            pool.note_op_error(&app, &connection_id, &e).await;
             Err(e)
         }
     }
@@ -351,6 +442,122 @@ pub async fn remote_delete(
     }
 }
 
+/// Recursively delete a folder and everything under it.
+#[tauri::command]
+pub async fn remote_delete_dir(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+    pool: State<'_, Arc<SessionPool>>,
+    connection_id: String,
+    path: String,
+) -> Result<()> {
+    let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
+    let s = store.read_secret(&connection_id)?;
+    LogBuilder::new(Level::Warn, "connection")
+        .connector(c.kind)
+        .phase(Phase::Delete)
+        .connection(Some(&c.name))
+        .message(format!("Delete folder {}", display_path(&path)))
+        .emit(&app);
+    let backend = resolve_backend(&app, &pool, &c, &s).await?;
+    match backend.delete_dir(&path).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            pool.note_op_error(&app, &connection_id, &e).await;
+            log_error(&app, "connection", Some(&c.name), "Delete folder failed", &e);
+            Err(e)
+        }
+    }
+}
+
+/// Create a new empty folder at `path`.
+#[tauri::command]
+pub async fn remote_mkdir(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+    pool: State<'_, Arc<SessionPool>>,
+    connection_id: String,
+    path: String,
+) -> Result<()> {
+    let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
+    let s = store.read_secret(&connection_id)?;
+    LogBuilder::new(Level::Info, "connection")
+        .connector(c.kind)
+        .phase(Phase::Mkdir)
+        .connection(Some(&c.name))
+        .message(format!("New folder {}", display_path(&path)))
+        .emit(&app);
+    let backend = resolve_backend(&app, &pool, &c, &s).await?;
+    match backend.mkdir(&path).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            pool.note_op_error(&app, &connection_id, &e).await;
+            log_error(&app, "connection", Some(&c.name), "New folder failed", &e);
+            Err(e)
+        }
+    }
+}
+
+/// Rename / move `from` to `to` within the same connection.
+#[tauri::command]
+pub async fn remote_rename(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+    pool: State<'_, Arc<SessionPool>>,
+    connection_id: String,
+    from: String,
+    to: String,
+    is_dir: bool,
+) -> Result<()> {
+    let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
+    let s = store.read_secret(&connection_id)?;
+    LogBuilder::new(Level::Info, "connection")
+        .connector(c.kind)
+        .phase(Phase::Rename)
+        .connection(Some(&c.name))
+        .message(format!("Rename {} → {}", display_path(&from), display_path(&to)))
+        .emit(&app);
+    let backend = resolve_backend(&app, &pool, &c, &s).await?;
+    match backend.rename(&from, &to, is_dir).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            pool.note_op_error(&app, &connection_id, &e).await;
+            log_error(&app, "connection", Some(&c.name), "Rename failed", &e);
+            Err(e)
+        }
+    }
+}
+
+/// Server-side copy of `from` to `to` (S3 family only).
+#[tauri::command]
+pub async fn remote_copy(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+    pool: State<'_, Arc<SessionPool>>,
+    connection_id: String,
+    from: String,
+    to: String,
+    is_dir: bool,
+) -> Result<()> {
+    let c = store.get(&connection_id).ok_or_else(|| Error::NotFound(connection_id.clone()))?;
+    let s = store.read_secret(&connection_id)?;
+    LogBuilder::new(Level::Info, "connection")
+        .connector(c.kind)
+        .phase(Phase::Copy)
+        .connection(Some(&c.name))
+        .message(format!("Copy {} → {}", display_path(&from), display_path(&to)))
+        .emit(&app);
+    let backend = resolve_backend(&app, &pool, &c, &s).await?;
+    match backend.copy(&from, &to, is_dir).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            pool.note_op_error(&app, &connection_id, &e).await;
+            log_error(&app, "connection", Some(&c.name), "Copy failed", &e);
+            Err(e)
+        }
+    }
+}
+
 // --- Local filesystem ---
 
 #[tauri::command]
@@ -366,6 +573,12 @@ pub async fn fs_list(path: String, show_hidden: Option<bool>) -> Result<Vec<Loca
 #[tauri::command]
 pub async fn fs_parent(path: String) -> Result<String> {
     localfs::parent(&path)
+}
+
+/// Whether a local path already exists — the download conflict pre-flight.
+#[tauri::command]
+pub async fn fs_exists(path: String) -> Result<bool> {
+    Ok(localfs::exists(&path))
 }
 
 // --- Window controls ---

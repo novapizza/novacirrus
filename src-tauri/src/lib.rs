@@ -10,6 +10,7 @@ mod secret_store;
 mod session;
 mod sftp;
 mod taxonomy;
+mod transfers;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -40,6 +41,9 @@ pub fn run() {
             // Live session pool: SFTP/FTP connections stay open and are reused
             // across operations until the user disconnects or the server drops.
             app.manage(Arc::new(session::SessionPool::new()));
+
+            // Registry of in-flight transfers, so they can be canceled by id.
+            app.manage(Arc::new(transfers::Transfers::new()));
 
             // SFTP host keys persist next to connections.json (dir created by
             // Store::load above).
@@ -72,11 +76,18 @@ pub fn run() {
             commands::fs_home,
             commands::fs_list,
             commands::fs_parent,
+            commands::fs_exists,
             commands::remote_list,
             commands::remote_search,
             commands::remote_download,
             commands::remote_upload,
             commands::remote_delete,
+            commands::remote_delete_dir,
+            commands::remote_mkdir,
+            commands::remote_rename,
+            commands::remote_copy,
+            commands::remote_exists,
+            commands::cancel_transfer,
             commands::window_close,
             commands::window_minimize,
             commands::window_toggle_maximize,

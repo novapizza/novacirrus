@@ -10,8 +10,9 @@
 //! absolute path (or "" for the connection's default location).
 
 use crate::connections::{Connection, ConnectionKind, ConnectionSecret};
-use crate::error::Result;
+use crate::error::{AppError, Error, Result};
 use crate::s3::ObjectEntry;
+use crate::taxonomy::{ErrorCategory, Phase};
 use crate::{ftp, s3, sftp};
 use async_trait::async_trait;
 use serde::Serialize;
@@ -31,6 +32,9 @@ pub struct Caps {
     pub resume: bool,
     /// Top level is a set of buckets shown as virtual folders.
     pub virtual_buckets: bool,
+    /// Can copy/duplicate an object entirely on the server (no download+reupload).
+    /// True for the S3 family (`CopyObject`); SFTP/FTP have no copy primitive.
+    pub server_side_copy: bool,
 }
 
 impl Caps {
@@ -45,11 +49,13 @@ impl Caps {
                 multipart: true,
                 resume: false,
                 virtual_buckets: true,
+                server_side_copy: true,
             },
             ConnectionKind::Sftp | ConnectionKind::Ftp | ConnectionKind::Ftps => Caps {
                 multipart: false,
                 resume: false,
                 virtual_buckets: false,
+                server_side_copy: false,
             },
         }
     }
@@ -97,20 +103,63 @@ pub trait Remote: Send + Sync {
     ) -> Result<()>;
 
     /// Upload every `(abs path, path relative to the upload root)` pair into
-    /// `remote_base`, reusing one connection. Returns the number of files sent.
+    /// `remote_base`, reusing one connection. The whole folder is reported as a
+    /// single transfer (`transfer_id`) with aggregate progress. Returns the
+    /// number of files sent.
     async fn upload_dir(
         &self,
         app: &AppHandle,
         remote_base: &str,
         files: &[(PathBuf, String)],
+        transfer_id: String,
     ) -> Result<usize>;
 
+    /// Whether `path` already exists on the remote. `is_dir` lets the S3 family
+    /// distinguish an object (`head`) from a key prefix (`list`); SFTP/FTP ignore
+    /// it. Used by the upload conflict pre-flight; best-effort (a probe failure
+    /// other than "missing" propagates).
+    async fn exists(&self, path: &str, is_dir: bool) -> Result<bool>;
+
     async fn delete(&self, path: &str) -> Result<()>;
+
+    /// Recursively delete a folder and everything under it. S3 enumerates the
+    /// key prefix and batch-deletes; SFTP/FTP walk the tree and remove children
+    /// before their parents. Distinct from [`delete`] (single file / empty dir)
+    /// so the caller can pick the right semantics from the entry's kind.
+    async fn delete_dir(&self, path: &str) -> Result<()>;
+
+    /// Create an empty folder at `path`. S3 writes a zero-byte `path/` marker
+    /// object; SFTP/FTP issue a real mkdir.
+    async fn mkdir(&self, path: &str) -> Result<()>;
+
+    /// Rename / move `from` to `to` (same backend). `is_dir` tells the S3 family
+    /// whether to operate on a single key or walk the whole prefix; SFTP/FTP do a
+    /// native rename and ignore it.
+    async fn rename(&self, from: &str, to: &str, is_dir: bool) -> Result<()>;
+
+    /// Server-side copy of `from` to `to`. Only the S3 family implements this
+    /// (`CopyObject`); other backends have no copy primitive and return a clear
+    /// "unsupported" error — the UI gates this behind [`Caps::server_side_copy`].
+    async fn copy(&self, _from: &str, _to: &str, _is_dir: bool) -> Result<()> {
+        Err(unsupported("copy"))
+    }
 
     /// Gracefully close the underlying session, if any. Called when the user
     /// disconnects or a throwaway (test) backend is done. Default: nothing —
     /// dropping the backend closes the socket. FTP overrides to send QUIT.
     async fn disconnect(&self) {}
+}
+
+/// A "this protocol can't do that" error, used by trait defaults (e.g. copy on
+/// SFTP/FTP). Classified as `Client` since it's the request that's invalid here.
+pub(crate) fn unsupported(op: &str) -> Error {
+    Error::App(
+        AppError::new(
+            ErrorCategory::Client,
+            format!("{op} is not supported by this connection type"),
+        )
+        .phase(Phase::Config),
+    )
 }
 
 /// Establish a live backend for `c`. SFTP/FTP open and authenticate a real
@@ -159,7 +208,7 @@ pub async fn upload(
 ) -> Result<()> {
     if std::fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
         let files = collect_files_rel(src)?;
-        backend.upload_dir(app, remote, &files).await?;
+        backend.upload_dir(app, remote, &files, transfer_id).await?;
         return Ok(());
     }
     backend.upload_file(app, src, remote, transfer_id).await

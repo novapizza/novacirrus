@@ -12,6 +12,8 @@ import {
   Upload,
   Trash2,
   Copy,
+  CopyPlus,
+  Pencil,
   ChevronUp,
   ChevronDown as ChevDown,
 } from "lucide-react";
@@ -39,6 +41,11 @@ type Props = {
   onAction?: (files: FileNode[]) => void;
   onDelete?: (files: FileNode[]) => void;
   onCopyPath?: (file: FileNode) => void;
+  /** Rename a single entry in place. */
+  onRename?: (file: FileNode) => void;
+  /** Server-side duplicate of a single entry (gated by `canDuplicate`). */
+  onDuplicate?: (file: FileNode) => void;
+  canDuplicate?: boolean;
   emptyMessage?: string;
   rightHeaderSlot?: React.ReactNode;
 };
@@ -58,6 +65,9 @@ export function FilePane({
   onAction,
   onDelete,
   onCopyPath,
+  onRename,
+  onDuplicate,
+  canDuplicate,
   emptyMessage,
   rightHeaderSlot,
 }: Props) {
@@ -190,6 +200,12 @@ export function FilePane({
         onClick: () => onAction?.(targets),
         shortcut: "↵",
       });
+    }
+    if (onRename && !multiple) {
+      items.push({ type: "item", label: "Rename", icon: <Pencil className="h-3.5 w-3.5" />, onClick: () => onRename(f) });
+    }
+    if (onDuplicate && canDuplicate && !multiple) {
+      items.push({ type: "item", label: "Duplicate", icon: <CopyPlus className="h-3.5 w-3.5" />, onClick: () => onDuplicate(f) });
     }
     if (onCopyPath && !multiple) {
       items.push({ type: "item", label: "Copy path", icon: <Copy className="h-3.5 w-3.5" />, onClick: () => onCopyPath(f) });

@@ -21,6 +21,8 @@ export type Caps = {
   multipart: boolean;
   resume: boolean;
   virtualBuckets: boolean;
+  /** Server-side copy/duplicate (S3 family). SFTP/FTP have no copy primitive. */
+  serverSideCopy: boolean;
 };
 
 export type Connection = {
@@ -75,7 +77,8 @@ export type TransferEvent =
   | { type: "start"; id: string; name: string; total: number; direction: "up" | "down" }
   | { type: "progress"; id: string; transferred: number; total: number }
   | { type: "done"; id: string }
-  | { type: "error"; id: string; error: AppError };
+  | { type: "error"; id: string; error: AppError }
+  | { type: "canceled"; id: string };
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -138,13 +141,54 @@ export function formatBytes(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
+/** A unit of transfer work the scheduler can run, cancel, and re-run (retry).
+ *  `src`/`dest` are the backend command arguments: for an upload, `src` is the
+ *  local path and `dest` the remote target; for a download, `src` is the remote
+ *  path and `dest` the local target. */
+export type TransferJob = {
+  id: string;
+  connectionId: string;
+  direction: "up" | "down";
+  src: string;
+  dest: string;
+  name: string;
+  /** SFTP/FTP share one control connection, so the scheduler runs at most one
+   *  transfer per connection for them; S3 (multipart) runs them in parallel. */
+  serial: boolean;
+};
+
+export type TransferStatus = "queued" | "active" | "done" | "error" | "canceled";
+
 export type Transfer = {
   id: string;
   name: string;
   direction: "up" | "down";
   total: number;
   transferred: number;
-  status: "active" | "done" | "error";
+  status: TransferStatus;
   error?: AppError;
   startedAt: number;
+  /** Smoothed throughput in bytes/sec while active (set from progress ticks). */
+  speed?: number;
+  /** Last progress sample, for computing `speed`. */
+  sample?: { at: number; bytes: number };
+  /** The originating job, kept so a failed/canceled transfer can be retried. */
+  job: TransferJob;
 };
+
+/** Human throughput, e.g. "4.2 MB/s". */
+export function formatSpeed(bytesPerSec: number): string {
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+/** Human duration from seconds, e.g. "1m 05s" / "12s". */
+export function formatEta(seconds: number): string {
+  if (!isFinite(seconds) || seconds < 0) return "—";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${String(rem).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+}
