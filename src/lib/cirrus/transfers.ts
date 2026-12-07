@@ -12,8 +12,8 @@ import type { AppError, Transfer, TransferJob, TransferEvent } from "./types";
 /** A job description without an id — the scheduler assigns the id on enqueue. */
 export type NewTransferJob = Omit<TransferJob, "id">;
 
-const DEFAULT_CONCURRENCY = 3;
-const MAX_CONCURRENCY = 8;
+export const DEFAULT_CONCURRENCY = 3;
+export const MAX_CONCURRENCY = 8;
 /** Minimum gap between throughput samples, so the rate isn't dominated by noise. */
 const SAMPLE_MS = 400;
 

@@ -1,35 +1,14 @@
 import { PanelResizeHandle } from "react-resizable-panels";
 
-/**
- * Resize handle. v3 API: PanelResizeHandle renders a div you can style.
- * 4px wide hairline that turns blue on hover/drag.
- */
+/* Resize handles between the sidebar, the panes and the bottom panel: a 1px
+   line with the resize pointer and no hover colour (STYLEGUIDE.md › Levels,
+   as NovaPad's). react-resizable-panels keeps a few pixels of grab area
+   round it (hitAreaMargins). */
+
 export function VHandle() {
-  return (
-    <PanelResizeHandle
-      className="
-        group/handle relative w-1 shrink-0
-        cursor-col-resize bg-border/60
-        transition-colors duration-150
-        hover:bg-primary/60
-        data-[resize-handle-state=hover]:bg-primary/60
-        data-[resize-handle-state=drag]:bg-primary
-      "
-    />
-  );
+  return <PanelResizeHandle className="w-px shrink-0 bg-line" style={{ cursor: "col-resize" }} />;
 }
 
 export function HHandle() {
-  return (
-    <PanelResizeHandle
-      className="
-        group/handle relative h-1 shrink-0
-        cursor-row-resize bg-border/60
-        transition-colors duration-150
-        hover:bg-primary/60
-        data-[resize-handle-state=hover]:bg-primary/60
-        data-[resize-handle-state=drag]:bg-primary
-      "
-    />
-  );
+  return <PanelResizeHandle className="h-px shrink-0 bg-line" style={{ cursor: "row-resize" }} />;
 }

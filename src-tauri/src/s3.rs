@@ -133,7 +133,7 @@ pub(crate) fn needs_bucket(op: &str) -> Error {
             format!("{op} requires a bucket in the path"),
         )
         .phase(Phase::Config)
-        .remediation("Open the bucket first, then retry — the path must start with a bucket name."),
+        .remediation("Open the bucket first, then retry. The path must start with a bucket name."),
     )
 }
 
@@ -182,10 +182,10 @@ impl Remote for S3Backend {
                 .send()
                 .await
                 .map_err(|e| classify_s3(self.c.kind, Phase::List, &e))?;
-            return Ok(format!("OK — bucket \"{bucket}\" reachable"));
+            return Ok(format!("OK: bucket \"{bucket}\" reachable"));
         }
         let bs = list_buckets(&self.c, &self.s).await?;
-        Ok(format!("OK — {} bucket(s)", bs.len()))
+        Ok(format!("OK: {} bucket(s)", bs.len()))
     }
 
     async fn list(&self, path: &str) -> Result<Vec<ObjectEntry>> {

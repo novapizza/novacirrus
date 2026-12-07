@@ -3,7 +3,7 @@ export type ConnectionKind = "s3" | "r2" | "s3-compat" | "sftp" | "ftp" | "ftps"
 export const KIND_LABEL: Record<ConnectionKind, string> = {
   s3: "S3",
   r2: "R2",
-  "s3-compat": "S3-Compat",
+  "s3-compat": "S3-compatible",
   sftp: "SFTP",
   ftp: "FTP",
   ftps: "FTPS",
@@ -130,7 +130,12 @@ export type FileNode = {
   name: string;
   kind: "folder" | "file";
   size?: number;
-  modified: string;
+  /** Last change as epoch milliseconds. FilePane shows it as
+   *  `YYYY-MM-DD HH:MM` (24-hour, local time) and sorts by it. */
+  modifiedAt?: number;
+  /** Old display string, no longer read. Drop it once routes/index.tsx
+   *  passes `modifiedAt`. */
+  modified?: string;
   ext?: string;
 };
 
@@ -183,7 +188,7 @@ export function formatSpeed(bytesPerSec: number): string {
 
 /** Human duration from seconds, e.g. "1m 05s" / "12s". */
 export function formatEta(seconds: number): string {
-  if (!isFinite(seconds) || seconds < 0) return "—";
+  if (!isFinite(seconds) || seconds < 0) return "";
   const s = Math.round(seconds);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);

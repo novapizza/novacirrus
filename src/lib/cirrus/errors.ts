@@ -20,10 +20,10 @@ export function appError(e: unknown): AppError {
   return { category: "unknown", retryable: false, summary };
 }
 
-/** Human one-liner: summary plus remediation hint when present. */
+/** Human one-liner: the summary, then the remediation as a second sentence. */
 export function errText(e: unknown): string {
   const a = appError(e);
-  return a.remediation ? `${a.summary} — ${a.remediation}` : a.summary;
+  return a.remediation ? `${a.summary}. ${a.remediation}` : a.summary;
 }
 
 export const CATEGORY_LABEL: Record<ErrorCategory, string> = {

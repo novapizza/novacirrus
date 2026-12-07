@@ -1,44 +1,50 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Folder,
-  FileText,
-  FileImage,
-  FileCode,
-  FileType,
-  ChevronRight,
-  ArrowUp,
-  ArrowDown,
-  Download,
-  Upload,
-  Trash2,
-  Copy,
-  CopyPlus,
-  Pencil,
-  ChevronUp,
-  ChevronDown as ChevDown,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { tipKey } from "@/lib/cirrus/shortcuts";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type FileNode, formatBytes } from "@/lib/cirrus/types";
+import { Icon, type IconName } from "@/components/nova/Icon";
+import { BUTTON, ICON_BUTTON } from "@/components/nova/button-classes";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+
+/* A file pane (app guide › File panes), built like NovaFinder's List view:
+   the pane bar (name, path box, Up, extra buttons, the transfer button),
+   the column header, the rows, the status bar. Path box from NovaFinder's
+   Toolbar.tsx PathField, header from FileList.tsx, rows from FileRow.tsx,
+   status bar from StatusBar.tsx. */
 
 export type SortKey = "name" | "size" | "modified";
 export type SortDir = "asc" | "desc";
 
 type Props = {
   side: "local" | "remote";
-  title: string;
-  subtitle: string;
+  /** Pane name before the path box: "Local", or the connection's name. */
+  name: string;
+  /** Tooltip on the name (the kind and address, "SFTP deploy@example.com"). */
+  nameTip?: string;
+  /** The folder as segments; a click on one calls `onNavigate`. */
   path: string[];
+  /** Shown in the path box instead of the segments: "Buckets", or
+   *  "Results for “term”" with "3 matches" as `detail` (Meta rank). */
+  pathLabel?: { text: string; detail?: string };
+  onNavigate?: (segment: string, index: number) => void;
+  /** Up (⌘↑). Without it the button doesn't show. */
+  onUp?: () => void;
+  /** Up is disabled when false (at the top). Default true. */
+  canUp?: boolean;
+  /** Extra buttons between Up and the transfer button (Remote's New folder). */
+  actions?: ReactNode;
   files: FileNode[];
   loading?: boolean;
   focused?: boolean;
   onFocus?: () => void;
-  onNavigate?: (segment: string, index: number) => void;
   onOpenFolder?: (folderName: string) => void;
   /** Called when an item is "activated" (double-click or Enter). */
   onActivate?: (file: FileNode) => void;
-  /** Called for the row's primary action (download/upload). */
+  /** The transfer action (Upload on Local, Download on Remote): the pane
+   *  bar's button, the menu's row. */
   onAction?: (files: FileNode[]) => void;
+  /** Disables the transfer button even with a selection (no connection). */
+  actionDisabled?: boolean;
   onDelete?: (files: FileNode[]) => void;
   onCopyPath?: (file: FileNode) => void;
   /** Rename a single entry in place. */
@@ -46,30 +52,40 @@ type Props = {
   /** Server-side duplicate of a single entry (gated by `canDuplicate`). */
   onDuplicate?: (file: FileNode) => void;
   canDuplicate?: boolean;
-  emptyMessage?: string;
-  rightHeaderSlot?: React.ReactNode;
+  /** Empty state: a 24px icon over a caption. Default: folder, "Empty folder". */
+  empty?: { icon: IconName; text: string };
 };
+
+/** Name, Size, Modified. Shared by the header and the rows. */
+const GRID = "grid grid-cols-[minmax(0,1fr)_72px_112px] items-center gap-3 px-2.5";
+const DEFAULT_EMPTY: { icon: IconName; text: string } = { icon: "folder", text: "Empty folder" };
+/** Nova's short delay: a load quicker than this shows nothing. */
+const WAIT_DELAY = 200;
 
 export function FilePane({
   side,
-  title,
-  subtitle,
+  name,
+  nameTip,
   path,
+  pathLabel,
+  onNavigate,
+  onUp,
+  canUp = true,
+  actions,
   files,
   loading,
   focused,
   onFocus,
-  onNavigate,
   onOpenFolder,
   onActivate,
   onAction,
+  actionDisabled,
   onDelete,
   onCopyPath,
   onRename,
   onDuplicate,
   canDuplicate,
-  emptyMessage,
-  rightHeaderSlot,
+  empty,
 }: Props) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
@@ -77,6 +93,7 @@ export function FilePane({
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
   const listRef = useRef<HTMLDivElement | null>(null);
+  const waiting = useDelayed(!!loading, WAIT_DELAY);
 
   // Clear selection and scroll back to the top when navigating elsewhere.
   useEffect(() => {
@@ -94,13 +111,17 @@ export function FilePane({
   const virtualizer = useVirtualizer({
     count: sorted.length,
     getScrollElement: () => listRef.current,
-    estimateSize: () => 30,
+    estimateSize: () => 28,
     overscan: 12,
   });
 
   const selectedFiles = useMemo(
     () => sorted.filter((f) => selected.has(f.name)),
     [sorted, selected],
+  );
+  const selectedBytes = useMemo(
+    () => selectedFiles.reduce((n, f) => n + (f.kind === "file" ? (f.size ?? 0) : 0), 0),
+    [selectedFiles],
   );
 
   const click = (f: FileNode, e: React.MouseEvent) => {
@@ -138,6 +159,8 @@ export function FilePane({
   };
 
   const onRowKeyDown = (e: React.KeyboardEvent) => {
+    // Enter and Space on a pane bar button belong to the button.
+    if ((e.key === "Enter" || e.key === " ") && (e.target as HTMLElement).closest("button")) return;
     if (sorted.length === 0) return;
     const curName = anchor && selected.has(anchor) ? anchor : sorted[0]?.name;
     const idx = curName ? indexOf(curName) : -1;
@@ -156,7 +179,9 @@ export function FilePane({
       moveTo(sorted.length - 1, e.shiftKey);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const current = sorted.find((f) => selected.has(f.name)) ?? (anchor ? sorted.find((f) => f.name === anchor) : null);
+      const current =
+        sorted.find((f) => selected.has(f.name)) ??
+        (anchor ? sorted.find((f) => f.name === anchor) : null);
       if (current) {
         if (current.kind === "folder") onOpenFolder?.(current.name);
         else onActivate?.(current);
@@ -172,6 +197,9 @@ export function FilePane({
     }
   };
 
+  const transferIcon: IconName = side === "local" ? "upload" : "download";
+  const transferLabel = side === "local" ? "Upload" : "Download";
+
   const buildMenu = (f: FileNode): MenuItem[] => {
     const multiple = selectedFiles.length > 1 && selected.has(f.name);
     const targets = multiple ? selectedFiles : [f];
@@ -180,42 +208,37 @@ export function FilePane({
       items.push({
         type: "item",
         label: "Open",
-        icon: <Folder className="h-3.5 w-3.5" />,
+        icon: "folder_open",
         onClick: () => onOpenFolder?.(f.name),
         shortcut: "↵",
       });
       if (side === "local") {
-        items.push({
-          type: "item",
-          label: "Upload folder",
-          icon: <Upload className="h-3.5 w-3.5" />,
-          onClick: () => onAction?.([f]),
-        });
+        items.push({ type: "item", label: "Upload", icon: "upload", onClick: () => onAction?.([f]) });
       }
     } else {
       items.push({
         type: "item",
-        label: side === "local" ? (multiple ? `Upload ${targets.length} items` : "Upload") : multiple ? `Download ${targets.length} items` : "Download",
-        icon: side === "local" ? <Upload className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />,
+        label: multiple ? `${transferLabel} ${targets.length} items` : transferLabel,
+        icon: transferIcon,
         onClick: () => onAction?.(targets),
         shortcut: "↵",
       });
     }
     if (onRename && !multiple) {
-      items.push({ type: "item", label: "Rename", icon: <Pencil className="h-3.5 w-3.5" />, onClick: () => onRename(f) });
+      items.push({ type: "item", label: "Rename", icon: "rename", onClick: () => onRename(f) });
     }
     if (onDuplicate && canDuplicate && !multiple) {
-      items.push({ type: "item", label: "Duplicate", icon: <CopyPlus className="h-3.5 w-3.5" />, onClick: () => onDuplicate(f) });
+      items.push({ type: "item", label: "Duplicate", icon: "duplicate", onClick: () => onDuplicate(f) });
     }
     if (onCopyPath && !multiple) {
-      items.push({ type: "item", label: "Copy path", icon: <Copy className="h-3.5 w-3.5" />, onClick: () => onCopyPath(f) });
+      items.push({ type: "item", label: "Copy path", icon: "copy", onClick: () => onCopyPath(f) });
     }
     if (onDelete) {
       items.push({ type: "separator" });
       items.push({
         type: "item",
         label: multiple ? `Delete ${targets.length} items` : "Delete",
-        icon: <Trash2 className="h-3.5 w-3.5" />,
+        icon: "trash",
         onClick: () => onDelete(targets),
         danger: true,
         shortcut: "⌘⌫",
@@ -224,58 +247,73 @@ export function FilePane({
     return items;
   };
 
+  const onSort = (k: SortKey) => {
+    if (k === sortKey) setSortDir(sortDir === "asc" ? "desc" : "asc");
+    else {
+      setSortKey(k);
+      setSortDir("asc");
+    }
+  };
+
+  const emptyState = empty ?? DEFAULT_EMPTY;
+  const count = sorted.length;
+
   return (
     <div
       tabIndex={0}
       role="group"
-      aria-label={`${title} pane`}
+      aria-label={`${name} pane`}
       onFocus={() => onFocus?.()}
       onClick={() => onFocus?.()}
       onKeyDown={onRowKeyDown}
-      className={`flex h-full flex-1 flex-col bg-card/40 outline-none transition-shadow ${
-        focused ? "ring-1 ring-inset ring-primary/40" : ""
-      }`}
+      className="flex h-full min-w-0 flex-1 flex-col bg-content outline-none focus-visible:outline-none"
     >
-      <div className="flex items-center justify-between border-b border-border/60 px-3 py-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                loading ? "animate-pulse bg-warning" : side === "local" ? "bg-foreground/40" : "bg-success"
-              }`}
-            />
-            {title}
-          </div>
-          <div className="mt-0.5 truncate text-[12px] text-muted-foreground" title={subtitle}>{subtitle}</div>
+      {/* Pane bar: 52px plus its edge, toolbar fill. */}
+      <div className="flex h-[53px] shrink-0 items-center gap-3 bg-toolbar px-2.5 pb-px edge-b">
+        <span
+          data-tip={nameTip}
+          aria-label={nameTip ? `${name}, ${nameTip}` : undefined}
+          className={`max-w-40 shrink-0 truncate text-xs font-semibold ${focused ? "text-fg" : "text-fg-tertiary"}`}
+        >
+          {name}
+        </span>
+        <PathBox path={path} label={pathLabel} onNavigate={onNavigate} name={name} />
+        <div className="flex shrink-0 items-center gap-3">
+          {onUp && (
+            <button
+              onClick={onUp}
+              disabled={!canUp}
+              data-tip={`Up (${tipKey("parentFolder")})`}
+              aria-label="Up"
+              className={ICON_BUTTON}
+            >
+              <Icon name="up" className="text-[16px]" />
+            </button>
+          )}
+          {actions}
+          {onAction && (
+            <button
+              onClick={() => selectedFiles.length > 0 && onAction(selectedFiles)}
+              disabled={selectedFiles.length === 0 || actionDisabled}
+              className={BUTTON}
+            >
+              <Icon name={transferIcon} className="text-[16px]" />
+              {transferLabel}
+            </button>
+          )}
         </div>
-        {rightHeaderSlot && <div className="flex items-center gap-1">{rightHeaderSlot}</div>}
       </div>
 
-      <nav
-        aria-label={`${title} path`}
-        className="flex items-center gap-1 overflow-x-auto border-b border-border/40 bg-background/30 px-3 py-1.5 text-[12px] text-muted-foreground scrollbar-mac"
-      >
-        {path.map((p, i) => (
-          <span key={i} className="flex shrink-0 items-center gap-1">
-            <button
-              onClick={() => onNavigate?.(p, i)}
-              className="rounded px-1 py-0.5 text-foreground/80 hover:bg-foreground/5"
-            >
-              {p}
-            </button>
-            {i < path.length - 1 && <ChevronRight className="h-3 w-3 opacity-50" />}
-          </span>
-        ))}
-      </nav>
-
-      <div className="grid grid-cols-[1fr_90px_140px] gap-3 border-b border-border/40 px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground/80">
-        <ColHeader k="name" sortKey={sortKey} sortDir={sortDir} onSort={setSort(setSortKey, setSortDir, sortKey, sortDir)}>
+      {/* Column header: toolbar fill, Meta rank, a line edge under it. It
+          sits outside the scroller, so it stays put while the rows scroll. */}
+      <div className={`${GRID} h-7 shrink-0 border-b border-line bg-toolbar text-[10px] font-medium text-fg-secondary`}>
+        <ColHeader k="name" sortKey={sortKey} sortDir={sortDir} onSort={onSort}>
           Name
         </ColHeader>
-        <ColHeader k="size" align="right" sortKey={sortKey} sortDir={sortDir} onSort={setSort(setSortKey, setSortDir, sortKey, sortDir)}>
+        <ColHeader k="size" align="right" sortKey={sortKey} sortDir={sortDir} onSort={onSort}>
           Size
         </ColHeader>
-        <ColHeader k="modified" sortKey={sortKey} sortDir={sortDir} onSort={setSort(setSortKey, setSortDir, sortKey, sortDir)}>
+        <ColHeader k="modified" sortKey={sortKey} sortDir={sortDir} onSort={onSort}>
           Modified
         </ColHeader>
       </div>
@@ -283,60 +321,73 @@ export function FilePane({
       <div
         ref={listRef}
         role="listbox"
-        aria-label={`${title} files`}
+        aria-label={`${name} files`}
         aria-multiselectable="true"
-        className="flex-1 overflow-y-auto scrollbar-mac"
+        className="min-h-0 flex-1 overflow-y-auto"
       >
-        {sorted.length === 0 && (
-          <div className="flex h-full items-center justify-center px-6 py-10 text-center text-[12px] text-muted-foreground">
-            {loading ? "Loading…" : (emptyMessage ?? "Empty")}
+        {count === 0 && loading && waiting && (
+          <div className="flex h-full items-center justify-center gap-2 px-6">
+            <Icon name="spinner" className="animate-spin text-[16px] text-fg-secondary" />
+            <span className="text-xs font-medium text-fg-secondary">Loading…</span>
           </div>
         )}
-        {sorted.length > 0 && (
+        {count === 0 && !loading && (
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
+            <Icon name={emptyState.icon} className="text-[24px] text-fg-tertiary" />
+            <span className="text-xs font-medium text-fg-secondary">{emptyState.text}</span>
+          </div>
+        )}
+        {count > 0 && (
           <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
             {virtualizer.getVirtualItems().map((vi) => {
               const f = sorted[vi.index];
-              const active = selected.has(f.name);
+              const isSelected = selected.has(f.name);
+              // Focused pane: the accent fill (app guide › Differs). The
+              // other pane: the inset selection ring.
+              const look = isSelected
+                ? focused
+                  ? "bg-accent text-on-accent"
+                  : "hover-overlay hover-overlay-square ring-(length:--selection-ring) ring-inset ring-accent"
+                : "hover-overlay hover-overlay-square";
+              const detail = isSelected && focused ? "" : "text-fg-secondary";
               return (
+                // The positioned wrapper holds the row: .hover-overlay sets
+                // position: relative, which would undo `absolute` here.
                 <div
                   key={f.name}
                   data-index={vi.index}
                   ref={virtualizer.measureElement}
-                  role="option"
-                  aria-selected={active}
-                  onMouseDown={(e) => click(f, e)}
-                  onDoubleClick={() => {
-                    if (f.kind === "folder") onOpenFolder?.(f.name);
-                    else onActivate?.(f);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    if (!selected.has(f.name)) {
-                      setSelected(new Set([f.name]));
-                      setAnchor(f.name);
-                    }
-                    onFocus?.();
-                    setMenu({ x: e.clientX, y: e.clientY, file: f });
-                  }}
+                  className="absolute left-0 top-0 w-full"
                   style={{ transform: `translateY(${vi.start}px)` }}
-                  className={`absolute left-0 top-0 grid w-full cursor-default grid-cols-[1fr_90px_140px] items-center gap-3 px-3 py-1.5 text-left text-[13px] ${
-                    active
-                      ? focused
-                        ? "bg-primary/15 text-foreground"
-                        : "bg-primary/8 text-foreground"
-                      : vi.index % 2 === 0
-                        ? "hover:bg-foreground/[0.03]"
-                        : "bg-foreground/[0.015] hover:bg-foreground/[0.04]"
-                  }`}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <FileIcon node={f} />
-                    <span className="truncate">{f.name}</span>
-                  </span>
-                  <span className="text-right font-mono text-[12px] text-muted-foreground">
-                    {f.kind === "folder" ? "—" : formatBytes(f.size ?? 0)}
-                  </span>
-                  <span className="truncate text-[12px] text-muted-foreground">{f.modified}</span>
+                  <div
+                    role="option"
+                    aria-selected={isSelected}
+                    onMouseDown={(e) => click(f, e)}
+                    onDoubleClick={() => {
+                      if (f.kind === "folder") onOpenFolder?.(f.name);
+                      else onActivate?.(f);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      if (!selected.has(f.name)) {
+                        setSelected(new Set([f.name]));
+                        setAnchor(f.name);
+                      }
+                      onFocus?.();
+                      setMenu({ x: e.clientX, y: e.clientY, file: f });
+                    }}
+                    className={`${GRID} h-7 text-[11px] font-medium ${look}`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Icon name={fileIcon(f)} className={`text-[16px] ${detail}`} />
+                      <span className={`truncate ${isSelected && focused ? "" : "text-fg"}`}>{f.name}</span>
+                    </span>
+                    <span className={`truncate text-right tabular-nums ${detail}`}>
+                      {f.kind === "folder" ? "" : formatBytes(f.size ?? 0)}
+                    </span>
+                    <span className={`truncate tabular-nums ${detail}`}>{formatDate(f.modifiedAt)}</span>
+                  </div>
                 </div>
               );
             })}
@@ -344,24 +395,14 @@ export function FilePane({
         )}
       </div>
 
-      <div className="flex items-center justify-between border-t border-border/60 bg-background/30 px-3 py-1.5 text-[11px] text-muted-foreground">
-        <span aria-live="polite">
-          {selectedFiles.length > 0
-            ? `${selectedFiles.length} of ${sorted.length} selected`
-            : `${sorted.length} items`}
-        </span>
-        <button
-          onClick={() => selectedFiles.length > 0 && onAction?.(selectedFiles)}
-          disabled={selectedFiles.length === 0}
-          className="flex items-center gap-1 rounded px-1 py-0.5 disabled:opacity-50 hover:bg-foreground/5 disabled:hover:bg-transparent"
-        >
-          {side === "local" ? (
-            <ArrowUp className="h-3 w-3 text-primary" />
-          ) : (
-            <ArrowDown className="h-3 w-3 text-primary" />
-          )}
-          {side === "local" ? "Upload selected" : "Download selected"}
-        </button>
+      {/* Status bar: 23px plus its edge, toolbar fill, Meta rank. */}
+      <div
+        aria-live="polite"
+        className="flex h-6 shrink-0 items-center bg-toolbar px-2.5 pt-px text-[10px] font-medium text-fg-secondary tabular-nums edge-t"
+      >
+        {count} {count === 1 ? "item" : "items"}
+        {selectedFiles.length > 0 &&
+          `, ${selectedFiles.length} selected${selectedBytes > 0 ? ` (${formatBytes(selectedBytes)})` : ""}`}
       </div>
 
       <ContextMenu
@@ -375,19 +416,76 @@ export function FilePane({
   );
 }
 
-function setSort(
-  setKey: (k: SortKey) => void,
-  setDir: (d: SortDir) => void,
-  curKey: SortKey,
-  curDir: SortDir,
-) {
-  return (k: SortKey) => {
-    if (k === curKey) setDir(curDir === "asc" ? "desc" : "asc");
-    else {
-      setKey(k);
-      setDir("asc");
-    }
-  };
+/** The path box: NovaFinder's path field at rest (Toolbar.tsx PathField).
+ *  Segments at the Control rank, the last in fg, a 14px chevron between.
+ *  Earlier folders give up their width first, and past four the first ones
+ *  fold into "…", so a long path loses its left end. */
+function PathBox({
+  path,
+  label,
+  onNavigate,
+  name,
+}: {
+  path: string[];
+  label?: { text: string; detail?: string };
+  onNavigate?: (segment: string, index: number) => void;
+  name: string;
+}) {
+  const BOX =
+    "flex h-8 min-w-0 flex-1 items-center gap-1 overflow-hidden rounded-lg border border-line bg-elevated px-2.5 text-xs font-medium text-fg-secondary";
+
+  if (label) {
+    return (
+      <div className={BOX}>
+        <span className="truncate text-fg">{label.text}</span>
+        {label.detail && (
+          <span className="ml-1 shrink-0 text-[10px] font-medium text-fg-secondary tabular-nums">
+            {label.detail}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const MAX_SEGMENTS = 4;
+  const hidden = Math.max(0, path.length - MAX_SEGMENTS);
+  const visible = hidden > 0 ? path.slice(hidden) : path;
+
+  return (
+    <nav aria-label={`${name} path`} className={BOX}>
+      {hidden > 0 && (
+        <>
+          <button
+            onClick={() => onNavigate?.(path[hidden - 1], hidden - 1)}
+            data-tip={path.slice(0, hidden).join(" / ")}
+            aria-label={path[hidden - 1]}
+            className="shrink-0 hover:text-fg"
+          >
+            …
+          </button>
+          <Icon name="chevron_right" className="text-[14px] text-fg-tertiary" />
+        </>
+      )}
+      {visible.map((seg, i) => {
+        const abs = hidden + i;
+        const last = abs === path.length - 1;
+        return (
+          <span
+            key={abs}
+            className={`flex min-w-0 items-center gap-1 ${last ? "" : "shrink-[100] overflow-hidden"}`}
+          >
+            <button
+              onClick={() => onNavigate?.(seg, abs)}
+              className={`max-w-[160px] truncate ${last ? "text-fg" : "hover:text-fg"}`}
+            >
+              {seg}
+            </button>
+            {!last && <Icon name="chevron_right" className="text-[14px] text-fg-tertiary" />}
+          </span>
+        );
+      })}
+    </nav>
+  );
 }
 
 function ColHeader({
@@ -403,23 +501,48 @@ function ColHeader({
   sortDir: SortDir;
   onSort: (k: SortKey) => void;
   align?: "right";
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   const active = sortKey === k;
+  const chevron = active ? (
+    <Icon name={sortDir === "asc" ? "chevron_up" : "chevron_down"} className="text-[14px]" />
+  ) : null;
   return (
     <button
       onClick={() => onSort(k)}
       aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : undefined}
       aria-label={`Sort by ${k}`}
-      className={`flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium uppercase tracking-wider transition hover:bg-foreground/5 ${
-        active ? "text-foreground" : "text-muted-foreground/80"
+      className={`flex min-w-0 items-center gap-0.5 truncate ${
+        active ? "text-fg" : "hover:text-fg"
       } ${align === "right" ? "justify-end" : ""}`}
     >
-      {align === "right" && active && (sortDir === "asc" ? <ChevronUp className="h-3 w-3" /> : <ChevDown className="h-3 w-3" />)}
+      {align === "right" && chevron}
       {children}
-      {align !== "right" && active && (sortDir === "asc" ? <ChevronUp className="h-3 w-3" /> : <ChevDown className="h-3 w-3" />)}
+      {align !== "right" && chevron}
     </button>
   );
+}
+
+/** True once `on` has held for `ms`; false again as soon as it drops. */
+function useDelayed(on: boolean, ms: number): boolean {
+  const [late, setLate] = useState(false);
+  useEffect(() => {
+    if (!on) {
+      setLate(false);
+      return;
+    }
+    const t = setTimeout(() => setLate(true), ms);
+    return () => clearTimeout(t);
+  }, [on, ms]);
+  return late;
+}
+
+/** `YYYY-MM-DD HH:MM`, 24-hour, local time (Nova › Type). Empty when unknown. */
+function formatDate(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 function sortFiles(files: FileNode[], key: SortKey, dir: SortDir): FileNode[] {
@@ -429,39 +552,37 @@ function sortFiles(files: FileNode[], key: SortKey, dir: SortDir): FileNode[] {
     const fp = folderFirst(a, b);
     if (fp !== 0) return fp;
     if (key === "size") return ((a.size ?? 0) - (b.size ?? 0)) * mult;
-    if (key === "modified") return (a.modified ?? "").localeCompare(b.modified ?? "") * mult;
+    if (key === "modified") return ((a.modifiedAt ?? 0) - (b.modifiedAt ?? 0)) * mult;
     return a.name.toLowerCase().localeCompare(b.name.toLowerCase()) * mult;
   });
 }
 
-const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
-  png: FileImage,
-  jpg: FileImage,
-  jpeg: FileImage,
-  ico: FileImage,
-  webp: FileImage,
-  gif: FileImage,
-  svg: FileImage,
-  md: FileText,
-  txt: FileText,
-  log: FileText,
-  pdf: FileType,
-  yaml: FileCode,
-  yml: FileCode,
-  sh: FileCode,
-  js: FileCode,
-  ts: FileCode,
-  tsx: FileCode,
-  jsx: FileCode,
-  json: FileCode,
-  html: FileCode,
-  css: FileCode,
-  rs: FileCode,
+const EXT_ICON: Record<string, IconName> = {
+  png: "file_image",
+  jpg: "file_image",
+  jpeg: "file_image",
+  ico: "file_image",
+  webp: "file_image",
+  gif: "file_image",
+  svg: "file_image",
+  md: "file_text",
+  txt: "file_text",
+  log: "file_text",
+  pdf: "file_type",
+  yaml: "file_code",
+  yml: "file_code",
+  sh: "file_code",
+  js: "file_code",
+  ts: "file_code",
+  tsx: "file_code",
+  jsx: "file_code",
+  json: "file_code",
+  html: "file_code",
+  css: "file_code",
+  rs: "file_code",
 };
 
-function FileIcon({ node }: { node: FileNode }) {
-  if (node.kind === "folder")
-    return <Folder className="h-4 w-4 text-primary" fill="currentColor" fillOpacity={0.18} />;
-  const Icon = ICON_MAP[node.ext ?? ""] ?? FileText;
-  return <Icon className="h-4 w-4 text-muted-foreground" />;
+function fileIcon(f: FileNode): IconName {
+  if (f.kind === "folder") return "folder";
+  return EXT_ICON[(f.ext ?? "").toLowerCase()] ?? "file_text";
 }

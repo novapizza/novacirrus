@@ -98,7 +98,7 @@ impl ErrorCategory {
             ErrorCategory::Protocol => "The server replied unexpectedly. Check protocol/mode settings.",
             ErrorCategory::RateLimited => "The server is throttling requests. Retry after a short backoff.",
             ErrorCategory::Redirect => {
-                "The endpoint redirected the request — usually a wrong region or endpoint URL."
+                "The endpoint redirected the request. The region or endpoint URL is likely wrong."
             }
             ErrorCategory::Client => "The request was rejected as invalid. Check the path and parameters.",
             ErrorCategory::Server => "The server reported an internal error. Retrying may help.",

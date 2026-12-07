@@ -1,28 +1,31 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Novacirrus",
+  "productName": "NovaCirrus",
   "version": "0.1.0",
   "identifier": "io.cirrus.novacirrus",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
-    "macOSPrivateApi": true,
     "windows": [
       {
-        "title": "Novacirrus",
+        "title": "NovaCirrus",
         "width": 1280,
         "height": 840,
         "minWidth": 960,
         "minHeight": 600,
-        "decorations": false,
-        "transparent": true,
+        "decorations": true,
+        "transparent": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "shadow": true
+        "trafficLightPosition": {
+          "x": 20,
+          "y": 28
+        },
+        "backgroundColor": "#131313"
       }
     ],
     "security": {

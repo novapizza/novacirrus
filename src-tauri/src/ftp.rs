@@ -311,7 +311,7 @@ pub async fn check(ftp: &mut AsyncRustlsFtpStream, c: &Connection) -> Result<Str
         .pwd()
         .await
         .map_err(|e| ftp_err(connector, Phase::List, &e))?;
-    Ok(format!("OK — connected, cwd={pwd}"))
+    Ok(format!("OK: connected, cwd={pwd}"))
 }
 
 pub async fn list(

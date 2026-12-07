@@ -385,7 +385,7 @@ async fn open(c: &Connection, s: &ConnectionSecret) -> Result<SftpSession> {
 /// Probe a live session (used by the Test button and the pooled `test()`).
 pub async fn check(sftp: &SftpSession) -> Result<String> {
     let cwd = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
-    Ok(format!("OK — connected, cwd={cwd}"))
+    Ok(format!("OK: connected, cwd={cwd}"))
 }
 
 pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<ObjectEntry>> {

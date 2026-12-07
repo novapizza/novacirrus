@@ -1,7 +1,7 @@
-import { motion, AnimatePresence } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
-import { useModalEsc } from "@/hooks/use-modal-esc";
-import { useFocusTrap } from "@/hooks/use-focus-trap";
+import { Dialog } from "@/components/nova/Dialog";
+import { ACCENT_BUTTON, BUTTON, TEXT_FIELD } from "@/components/nova/button-classes";
+import { useDialogFocus } from "./ConfirmDialog";
 
 type Props = {
   open: boolean;
@@ -18,24 +18,23 @@ type Props = {
   onCancel: () => void;
 };
 
-/** A single-line text-input dialog. Used for New Folder and Rename. Submitting
- *  an empty (or unchanged-after-trim) value is blocked. Shares the ConfirmDialog
- *  chrome so the two read as one family. */
+/** A one-line text dialog, for New folder and Rename. An empty value can't
+ *  be submitted. Built like NovaFinder's PromptModal: Nova's text field,
+ *  Cancel and the accent confirm. */
 export function PromptDialog({
   open,
   title,
   label,
   initialValue = "",
   placeholder,
-  confirmLabel = "OK",
+  confirmLabel = "Save",
   selectTo,
   onConfirm,
   onCancel,
 }: Props) {
   const [value, setValue] = useState(initialValue);
   const inputRef = useRef<HTMLInputElement>(null);
-  useModalEsc(open, onCancel);
-  const trapRef = useFocusTrap<HTMLDivElement>(open);
+  const anchor = useDialogFocus(open, false);
 
   // Reset to the supplied initial value each time the dialog opens, then focus
   // and select (the stem, if `selectTo` is given, else all).
@@ -58,67 +57,43 @@ export function PromptDialog({
     onConfirm(v);
   };
 
+  if (!open) return null;
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.15 }}
-          className="fixed inset-0 z-[90] flex items-center justify-center"
-          onClick={onCancel}
-        >
-          <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" />
-
-          <motion.div
-            ref={trapRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={title}
-            tabIndex={-1}
-            onClick={(e) => e.stopPropagation()}
-            initial={{ y: -8, scale: 0.97, opacity: 0 }}
-            animate={{ y: 0, scale: 1, opacity: 1 }}
-            exit={{ y: -8, scale: 0.97, opacity: 0 }}
-            transition={{ type: "spring", stiffness: 420, damping: 30 }}
-            className="popover-shadow vibrancy relative w-[400px] overflow-hidden rounded-xl border border-border/60 bg-popover/95 outline-none"
-          >
-            <div className="p-5">
-              <h3 className="font-display text-[14px] font-semibold tracking-tight">{title}</h3>
-              {label && <p className="mt-1 text-[12px] text-muted-foreground">{label}</p>}
-              <input
-                ref={inputRef}
-                value={value}
-                placeholder={placeholder}
-                onChange={(e) => setValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    submit();
-                  }
-                }}
-                className="mt-3 h-9 w-full rounded-md border border-border/60 bg-background/50 px-3 text-[13px] text-foreground outline-none focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
-              />
-            </div>
-            <div className="flex items-center justify-end gap-2 border-t border-border/60 bg-background/30 px-5 py-3">
-              <button
-                onClick={onCancel}
-                className="h-8 rounded-md border border-border/60 bg-card/60 px-3 text-[12px] font-medium text-foreground/80 hover:bg-foreground/5"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={submit}
-                disabled={!value.trim()}
-                className="h-8 rounded-md bg-primary px-3 text-[12px] font-semibold text-primary-foreground shadow-sm transition hover:brightness-110 active:scale-[0.98] disabled:opacity-50"
-              >
-                {confirmLabel}
-              </button>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <Dialog
+      title={title}
+      body={label}
+      onCancel={onCancel}
+      buttons={
+        <>
+          <button type="button" onClick={onCancel} className={BUTTON}>
+            Cancel
+          </button>
+          <button type="button" onClick={submit} disabled={!value.trim()} className={ACCENT_BUTTON}>
+            {confirmLabel}
+          </button>
+        </>
+      }
+    >
+      <input
+        ref={(el) => {
+          inputRef.current = el;
+          anchor(el);
+        }}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submit();
+          }
+        }}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        className={`${TEXT_FIELD} w-full`}
+      />
+    </Dialog>
   );
 }

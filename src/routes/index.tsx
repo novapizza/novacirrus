@@ -3,11 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { listen } from "@tauri-apps/api/event";
-import { PanelGroup, Panel } from "react-resizable-panels";
-import { TitleBar } from "@/components/cirrus/TitleBar";
+import { PanelGroup, Panel, type ImperativePanelHandle } from "react-resizable-panels";
+import { TopBar } from "@/components/cirrus/TopBar";
 import { Sidebar } from "@/components/cirrus/Sidebar";
 import { FilePane } from "@/components/cirrus/FilePane";
-import { TransferQueue } from "@/components/cirrus/TransferQueue";
+import { BottomPanel } from "@/components/cirrus/BottomPanel";
 import { ConnectSheet } from "@/components/cirrus/ConnectSheet";
 import { WindowFrame } from "@/components/cirrus/WindowFrame";
 import { VHandle, HHandle } from "@/components/cirrus/Resize";
@@ -15,14 +15,17 @@ import { ConfirmDialog } from "@/components/cirrus/ConfirmDialog";
 import { PromptDialog } from "@/components/cirrus/PromptDialog";
 import { ConflictDialog, type ConflictChoice, type ConflictResolution } from "@/components/cirrus/ConflictDialog";
 import { ContextMenu } from "@/components/cirrus/ContextMenu";
-import { SettingsSheet, useSettings } from "@/components/cirrus/SettingsSheet";
-import { FileUp, FolderPlus, FolderUp, Plug, Unplug } from "lucide-react";
+import { SettingsPage } from "@/components/cirrus/settings/SettingsPage";
+import { useSettings, useShowThemeButton } from "@/lib/cirrus/settings";
+import { Icon } from "@/components/nova/Icon";
+import { ICON_BUTTON } from "@/components/nova/button-classes";
 import type { FileNode } from "@/lib/cirrus/types";
 import { useConnections } from "@/hooks/use-connections";
-import { useShortcuts } from "@/hooks/use-shortcut";
+import { useAppShortcuts } from "@/hooks/use-shortcut";
+import { tipKey } from "@/lib/cirrus/shortcuts";
+import { useUpdater } from "@/lib/cirrus/updater";
 import { api } from "@/lib/cirrus/ipc";
 import { enqueueTransfers, onTransferSettled, type NewTransferJob } from "@/lib/cirrus/transfers";
-import { errText } from "@/lib/cirrus/errors";
 import { toast } from "@/lib/cirrus/toast";
 import {
   type Connection,
@@ -39,7 +42,9 @@ export const Route = createFileRoute("/")({
 type Side = "local" | "remote";
 
 function Index() {
-  const { items: connections, refresh, loading: connectionsLoading, error: connectionsError } = useConnections();
+  const { items: connections, refresh, remove: removeConnection, loading: connectionsLoading, error: connectionsError } = useConnections();
+  // The connection the dialog edits; null for a new one.
+  const [editing, setEditing] = useState<Connection | null>(null);
 
   // `activeId` = the connected session (drives the remote pane). `selectedId` =
   // the merely-highlighted row. Single click selects; an explicit Connect
@@ -54,6 +59,7 @@ function Index() {
   const [confirm, setConfirm] = useState<{
     title: string;
     message?: string;
+    confirmLabel?: string;
     onConfirm: () => void;
   } | null>(null);
   const [prompt, setPrompt] = useState<{
@@ -68,7 +74,28 @@ function Index() {
   const [conflict, setConflict] = useState<{ name: string; where: string; remaining: number } | null>(null);
   const conflictResolver = useRef<((r: ConflictResolution) => void) | null>(null);
   const [focusedSide, setFocusedSide] = useState<Side>("local");
-  const [settings, setSet] = useSettings();
+  const [settings] = useSettings();
+  const showThemeButton = useShowThemeButton();
+  const updateNews = useUpdater().hasNews;
+  const tips = {
+    refresh: `Refresh (${tipKey("refresh")})`,
+    search: `Search (${tipKey("focusSearch")})`,
+    settings: `Settings (${tipKey("openSettings")})`,
+  };
+
+  // The bottom panel collapses to its 53px header: react-resizable-panels
+  // sizes in percent, so the collapsed size follows the column's height.
+  const bottomRef = useRef<ImperativePanelHandle>(null);
+  const [bottomCollapsed, setBottomCollapsed] = useState(false);
+  const [mainHeight, setMainHeight] = useState(700);
+  useEffect(() => {
+    const measure = () => setMainHeight(Math.max(200, window.innerHeight - 53 - 15));
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, []);
+  const bottomCollapsedPct = (53 / mainHeight) * 100;
+  const onMainLayout = useCallback(() => {}, []);
 
   // Search box text — live-filters the focused pane by name.
   const [searchQuery, setSearchQuery] = useState("");
@@ -76,8 +103,6 @@ function Index() {
   // Recursive remote search results (a flat snapshot for `term`), or null when browsing.
   const [remoteSearch, setRemoteSearch] = useState<{ term: string; results: FileNode[] } | null>(null);
   const [remoteSearching, setRemoteSearching] = useState(false);
-  // Position of the top-bar Upload menu (files / folder), or null when closed.
-  const [uploadMenu, setUploadMenu] = useState<{ x: number; y: number } | null>(null);
 
   const clearSearch = useCallback(() => {
     setSearchQuery("");
@@ -118,7 +143,7 @@ function Index() {
       await api.connect(c.id);
       setActiveId(c.id);
     } catch (e) {
-      toast.error("Couldn’t connect", errText(e));
+      toast.error(`Couldn't connect to ${c.name}`, e);
     } finally {
       setConnectingId((id) => (id === c.id ? null : id));
     }
@@ -137,7 +162,7 @@ function Index() {
       setConnectingId((id) => (id === e.payload.id ? null : id));
       setActiveId((cur) => {
         if (cur !== e.payload.id) return cur;
-        toast.info("Disconnected", e.payload.reason || "The server closed the connection.");
+        toast.warning("Disconnected", e.payload.reason || "The server closed the connection");
         return null;
       });
     });
@@ -148,7 +173,7 @@ function Index() {
 
   useEffect(() => {
     if (localCwd) return;
-    api.fsHome().then(setLocalCwd).catch((e) => toast.error("Could not load home", errText(e)));
+    api.fsHome().then(setLocalCwd).catch((e) => toast.error("Couldn't open Home", e));
   }, [localCwd]);
 
   // Reset the remote path whenever the active connection changes.
@@ -173,7 +198,7 @@ function Index() {
       const list = await api.fsList(localCwd, settings.showHidden);
       setLocalFiles(list.map(localToFileNode));
     } catch (e) {
-      toast.error("Could not read folder", errText(e));
+      toast.error("Couldn't open folder", e);
       setLocalFiles([]);
     } finally {
       setLocalLoading(false);
@@ -188,7 +213,7 @@ function Index() {
       const objs = await api.remoteList(active.id, remotePath);
       setRemoteFiles(objs.map(objectToFileNode));
     } catch (e) {
-      toast.error("Could not list remote", errText(e));
+      toast.error("Couldn't open remote folder", e);
     } finally {
       setRemoteLoading(false);
     }
@@ -266,10 +291,7 @@ function Index() {
   };
 
   const runRemoteSearch = useCallback(async () => {
-    if (!active) {
-      toast.error("No connection", "Pick a connection first.");
-      return;
-    }
+    if (!active) return;
     const q = searchQuery.trim();
     if (!q) {
       setRemoteSearch(null);
@@ -280,7 +302,7 @@ function Index() {
       const objs = await api.remoteSearch(active.id, remotePath, q);
       setRemoteSearch({ term: q, results: objs.map(objectToFileNode) });
     } catch (e) {
-      toast.error("Search failed", errText(e));
+      toast.error("Couldn't search", e);
     } finally {
       setRemoteSearching(false);
     }
@@ -327,10 +349,7 @@ function Index() {
   );
 
   const uploadFiles = async (fs: FileNode[]) => {
-    if (!active) {
-      toast.error("No connection", "Pick a connection first.");
-      return;
-    }
+    if (!active) return;
     const sep = localCwd.includes("\\") ? "\\" : "/";
     const serial = !active.caps?.multipart;
     const cands: Candidate[] = [];
@@ -350,10 +369,7 @@ function Index() {
   // Upload arbitrary local files/folders (from a picker) into the active remote
   // folder. `directory` is what the picker offered, so we know how to probe.
   const uploadPaths = async (srcPaths: string[], directory: boolean) => {
-    if (!active) {
-      toast.error("No connection", "Pick a connection first.");
-      return;
-    }
+    if (!active) return;
     const serial = !active.caps?.multipart;
     const cands: Candidate[] = [];
     for (const src of srcPaths) {
@@ -369,18 +385,10 @@ function Index() {
     queue(await resolveConflicts(cands, "the remote folder"));
   };
 
-  // Top-bar Upload button: open a small menu to choose files or a folder, since
-  // a single native dialog can't offer both at once.
-  const onUploadClick = (e: React.MouseEvent) => {
-    if (!active) {
-      toast.error("No connection", "Pick a connection first.");
-      return;
-    }
-    setUploadMenu({ x: e.clientX, y: e.clientY });
-  };
-
+  // The top bar's Upload menu: files or a folder, since one native dialog
+  // can't offer both at once.
   const pickAndUpload = async (directory: boolean) => {
-    setUploadMenu(null);
+    if (!active) return;
     const picked = await openDialog({ directory, multiple: true });
     if (!picked) return;
     await uploadPaths(Array.isArray(picked) ? picked : [picked], directory);
@@ -424,8 +432,9 @@ function Index() {
   const deleteRemote = (fs: FileNode[]) => {
     if (!active) return;
     setConfirm({
-      title: `Delete ${fs.length} item${fs.length > 1 ? "s" : ""}?`,
-      message: "This cannot be undone.",
+      title: fs.length === 1 ? `Delete ${fs[0].name}?` : `Delete ${fs.length} items?`,
+      message: "You can't undo this.",
+      confirmLabel: fs.length === 1 ? "Delete" : `Delete ${fs.length} items`,
       onConfirm: async () => {
         setConfirm(null);
         let count = 0;
@@ -438,21 +447,39 @@ function Index() {
             else await api.remoteDelete(active.id, target);
             count++;
           } catch (e) {
-            toast.error(`Delete failed: ${f.name}`, errText(e));
+            toast.error(`Couldn't delete ${f.name}`, e);
           }
         }
-        if (count > 0) toast.success(`Deleted ${count} item${count > 1 ? "s" : ""}`);
+        if (count > 0) toast.success(count === 1 ? `Deleted ${fs[0].name}` : `Deleted ${count} items`);
         refreshRemote();
+      },
+    });
+  };
+
+  // Delete a saved connection (the sidebar row's trash icon). The
+  // connection's session closes first if it's the open one.
+  const deleteConnection = (c: Connection) => {
+    setConfirm({
+      title: `Delete ${c.name}?`,
+      message: "You can't undo this.",
+      confirmLabel: "Delete",
+      onConfirm: async () => {
+        setConfirm(null);
+        try {
+          if (c.id === activeId) await disconnectConnection();
+          if (c.id === selectedId) setSelectedId(null);
+          await removeConnection(c.id);
+          toast.success(`Deleted ${c.name}`);
+        } catch (e) {
+          toast.error(`Couldn't delete ${c.name}`, e);
+        }
       },
     });
   };
 
   // Create a new folder under the current remote path.
   const newRemoteFolder = () => {
-    if (!active) {
-      toast.error("No connection", "Pick a connection first.");
-      return;
-    }
+    if (!active) return;
     setPrompt({
       title: "New folder",
       placeholder: "Folder name",
@@ -462,10 +489,10 @@ function Index() {
         const target = joinRemoteSegment(active, remotePath, name);
         try {
           await api.remoteMkdir(active.id, target);
-          toast.success("Folder created", name);
+          toast.success("Folder created");
           refreshRemote();
         } catch (e) {
-          toast.error("Couldn’t create folder", errText(e));
+          toast.error("Couldn't create folder", e);
         }
       },
     });
@@ -475,7 +502,7 @@ function Index() {
     if (!active) return;
     const isDir = f.kind === "folder";
     setPrompt({
-      title: `Rename ${isDir ? "folder" : "file"}`,
+      title: `Rename ${f.name}`,
       initialValue: f.name,
       selectTo: stemLength(f),
       confirmLabel: "Rename",
@@ -486,10 +513,10 @@ function Index() {
         const to = joinRemoteSegment(active, remotePath, newName);
         try {
           await api.remoteRename(active.id, from, to, isDir);
-          toast.success("Renamed", newName);
+          toast.success("Renamed");
           refreshRemote();
         } catch (e) {
-          toast.error("Rename failed", errText(e));
+          toast.error("Couldn't rename", e);
         }
       },
     });
@@ -503,10 +530,10 @@ function Index() {
     const to = joinRemoteSegment(active, remotePath, dupName);
     try {
       await api.remoteCopy(active.id, from, to, isDir);
-      toast.success("Duplicated", dupName);
+      toast.success("Duplicated");
       refreshRemote();
     } catch (e) {
-      toast.error("Duplicate failed", errText(e));
+      toast.error("Couldn't duplicate", e);
     }
   };
 
@@ -516,9 +543,9 @@ function Index() {
     const full = displayRemoteFull(active, target);
     try {
       await writeText(full);
-      toast.success("Copied", full);
+      toast.success("Path copied");
     } catch (e) {
-      toast.error("Copy failed", errText(e));
+      toast.error("Couldn't copy path", e);
     }
   };
 
@@ -527,33 +554,28 @@ function Index() {
     const full = `${localCwd.replace(/[/\\]+$/, "")}${sep}${f.name}`;
     try {
       await writeText(full);
-      toast.success("Copied", full);
+      toast.success("Path copied");
     } catch (e) {
-      toast.error("Copy failed", errText(e));
+      toast.error("Couldn't copy path", e);
     }
   };
 
   // --- Global shortcuts ---
-  useShortcuts([
-    { shortcut: { key: "n", mods: ["mod"], allowInInput: true }, handler: () => setConnectOpen(true) },
-    { shortcut: { key: "r", mods: ["mod"], allowInInput: true }, handler: () => {
+  useAppShortcuts({
+    newConnection: () => {
+      setEditing(null);
+      setConnectOpen(true);
+    },
+    refresh: () => {
       refreshLocal();
       refreshRemote();
-    }},
-    { shortcut: { key: "F5", mods: [], allowInInput: true }, handler: () => {
-      refreshLocal();
-      refreshRemote();
-    }},
-    { shortcut: { key: ",", mods: ["mod"], allowInInput: true }, handler: () => setSettingsOpen(true) },
-    { shortcut: { key: "/", mods: ["mod"], allowInInput: true }, handler: () => setSettingsOpen(true) },
-    { shortcut: { key: "k", mods: ["mod"], allowInInput: true }, handler: () => searchRef.current?.focus() },
-    { shortcut: { key: "1", mods: ["mod"] }, handler: () => setFocusedSide("local") },
-    { shortcut: { key: "2", mods: ["mod"] }, handler: () => setFocusedSide("remote") },
-    { shortcut: { key: "ArrowUp", mods: ["mod"] }, handler: () => {
-      if (focusedSide === "local") goLocalParent();
-      else goRemoteParent();
-    }},
-  ]);
+    },
+    openSettings: () => setSettingsOpen(true),
+    focusSearch: () => searchRef.current?.focus(),
+    focusLocal: () => setFocusedSide("local"),
+    focusRemote: () => setFocusedSide("remote"),
+    parentFolder: () => (focusedSide === "local" ? goLocalParent() : goRemoteParent()),
+  });
 
   // --- Display (apply live filter to the focused pane) ---
   const localView = focusedSide === "local" ? filterByName(localFiles, searchQuery) : localFiles;
@@ -563,163 +585,207 @@ function Index() {
       ? filterByName(remoteFiles, searchQuery)
       : remoteFiles;
 
-  const remotePathDisplay = remoteSearch ? [`Results: “${remoteSearch.term}”`] : remoteSegments;
-  const remoteSubtitle = remoteSearch
-    ? `${remoteSearch.results.length} match${remoteSearch.results.length === 1 ? "" : "es"} in ${remotePath || "all buckets"}`
-    : active
-      ? remoteDescription(active, remotePath)
-      : "No connection selected";
-  // At an S3 connection's top level the rows are buckets, not objects — folder
-  // ops (new folder / rename / duplicate) don't apply there. Also suppressed in
-  // recursive-search mode, where row names are relative paths, not in-folder names.
+  // At an S3 connection's top level the rows are buckets, not objects: folder
+  // ops (new folder, rename, duplicate) don't apply there. Also off in
+  // recursive-search mode, where row names are relative paths.
   const atBucketRoot = !!active?.caps?.virtualBuckets && !remotePath;
   const canFolderOps = !!active && !atBucketRoot && !remoteSearch;
 
-  const localEmpty = focusedSide === "local" && searchQuery.trim() ? "No matches." : undefined;
+  const remotePathLabel = remoteSearch
+    ? {
+        text: `Results for “${remoteSearch.term}”`,
+        detail: `${remoteSearch.results.length} match${remoteSearch.results.length === 1 ? "" : "es"}`,
+      }
+    : atBucketRoot
+      ? { text: "Buckets" }
+      : undefined;
+
+  const filtering = !!searchQuery.trim();
+  const localEmpty = focusedSide === "local" && filtering ? { icon: "search" as const, text: "No matches" } : undefined;
   const remoteEmpty = !active
-    ? "Add or pick a connection from the sidebar."
-    : remoteSearch || (focusedSide === "remote" && searchQuery.trim())
-      ? "No matches."
-      : "Empty folder.";
+    ? { icon: "connect" as const, text: "Double-click a connection to open it" }
+    : remoteSearch || (focusedSide === "remote" && filtering)
+      ? { icon: "search" as const, text: "No matches" }
+      : { icon: "folder" as const, text: "Empty folder" };
+
+  const toggleSettings = () => {
+    setSettingsOpen((o) => {
+      // Settings › Connections may have added or removed some.
+      if (o) refresh();
+      return !o;
+    });
+  };
 
   return (
     <WindowFrame>
-      <TitleBar
-        onConnect={() => setConnectOpen(true)}
-        connectedTo={
-          active
-            ? `${active.username ?? ""}${active.username ? "@" : ""}${active.host ?? active.endpoint ?? ""}`
-            : undefined
-        }
-        onDisconnect={active ? disconnectConnection : undefined}
+      <TopBar
+        settingsOpen={settingsOpen}
+        onToggleSettings={toggleSettings}
+        settingsNews={updateNews}
+        showThemeButton={showThemeButton}
         onRefresh={() => {
           refreshLocal();
           refreshRemote();
         }}
-        onSettings={() => setSettingsOpen(true)}
-        refreshing={localLoading || remoteLoading || remoteSearching}
+        canUpload={!!active && canFolderOps}
+        onUploadFiles={() => pickAndUpload(false)}
+        onUploadFolder={() => pickAndUpload(true)}
         search={searchQuery}
         onSearchChange={setSearchQuery}
         onSearchSubmit={() => {
           if (focusedSide === "remote") runRemoteSearch();
         }}
         searchRef={searchRef}
-        searchHint={focusedSide === "remote" && !remoteSearch ? "↵ subfolders" : undefined}
+        searchPlaceholder={focusedSide === "remote" && active && !remoteSearch ? "Search, ↵ for subfolders" : "Search files"}
         searching={remoteSearching}
-        onUpload={onUploadClick}
+        onDisconnect={active ? disconnectConnection : undefined}
+        tips={tips}
       />
 
-      <PanelGroup direction="horizontal" className="flex-1 overflow-hidden" autoSaveId="cirrus.shell">
-        <Panel defaultSize={20} minSize={14} maxSize={45}>
-          <Sidebar
-            connections={connections}
-            connectedId={activeId}
-            selectedId={selectedId}
-            connectingId={connectingId}
-            onSelect={selectConnection}
-            onConnect={connectConnection}
-            onContextMenu={(c, x, y) => setConnMenu({ c, x, y })}
-            onNewConnection={() => setConnectOpen(true)}
-            loading={connectionsLoading}
-            error={connectionsError}
-            onRetry={refresh}
-          />
-        </Panel>
-        <VHandle />
-        <Panel minSize={30}>
-          <PanelGroup direction="vertical" autoSaveId="cirrus.main">
-            <Panel defaultSize={72} minSize={20}>
-              <PanelGroup direction="horizontal" className="h-full" autoSaveId="cirrus.panes">
-                <Panel defaultSize={50} minSize={15}>
-                  <FilePane
-                    side="local"
-                    title="Local"
-                    subtitle={localCwd || "Loading…"}
-                    path={localPath}
-                    files={localView}
-                    loading={localLoading}
-                    focused={focusedSide === "local"}
-                    onFocus={() => setFocusedSide("local")}
-                    onNavigate={onLocalNavigate}
-                    onOpenFolder={onLocalOpenFolder}
-                    onActivate={(f) => uploadFiles([f])}
-                    onAction={uploadFiles}
-                    onCopyPath={copyLocalPath}
-                    emptyMessage={localEmpty}
-                  />
-                </Panel>
-                <VHandle />
-                <Panel defaultSize={50} minSize={15}>
-                  <FilePane
-                    side="remote"
-                    title={`Remote · ${active ? KIND_LABEL[active.kind] : "—"}`}
-                    subtitle={remoteSubtitle}
-                    path={remotePathDisplay}
-                    files={remoteView}
-                    loading={remoteLoading || remoteSearching}
-                    focused={focusedSide === "remote"}
-                    onFocus={() => setFocusedSide("remote")}
-                    onNavigate={onRemoteNavigate}
-                    onOpenFolder={onRemoteOpenFolder}
-                    onActivate={(f) => downloadFiles([f])}
-                    onAction={downloadFiles}
-                    onDelete={deleteRemote}
-                    onCopyPath={copyRemotePath}
-                    onRename={canFolderOps ? renameRemote : undefined}
-                    onDuplicate={canFolderOps ? duplicateRemote : undefined}
-                    canDuplicate={!!active?.caps?.serverSideCopy}
-                    emptyMessage={remoteEmpty}
-                    rightHeaderSlot={
-                      canFolderOps ? (
+      {settingsOpen ? (
+        <SettingsPage onClose={toggleSettings} />
+      ) : (
+        <PanelGroup direction="horizontal" className="min-h-0 flex-1" autoSaveId="cirrus.shell">
+          <Panel defaultSize={20} minSize={14} maxSize={45}>
+            <Sidebar
+              connections={connections}
+              connectedId={activeId}
+              selectedId={selectedId}
+              connectingId={connectingId}
+              onSelect={selectConnection}
+              onClearSelection={() => setSelectedId(null)}
+              onConnect={connectConnection}
+              onContextMenu={(c, x, y) => setConnMenu({ c, x, y })}
+              onNewConnection={() => {
+                setEditing(null);
+                setConnectOpen(true);
+              }}
+              onEdit={(c) => {
+                setEditing(c);
+                setConnectOpen(true);
+              }}
+              onDelete={deleteConnection}
+              loading={connectionsLoading}
+              error={connectionsError}
+              onRetry={refresh}
+            />
+          </Panel>
+          <VHandle />
+          <Panel minSize={30}>
+            <PanelGroup direction="vertical" autoSaveId="cirrus.main" onLayout={onMainLayout}>
+              <Panel defaultSize={72} minSize={20}>
+                <PanelGroup direction="horizontal" className="h-full" autoSaveId="cirrus.panes">
+                  <Panel defaultSize={50} minSize={15}>
+                    <FilePane
+                      side="local"
+                      name="Local"
+                      nameTip={localCwd || undefined}
+                      path={localPath}
+                      onNavigate={onLocalNavigate}
+                      onUp={goLocalParent}
+                      files={localView}
+                      loading={localLoading}
+                      focused={focusedSide === "local"}
+                      onFocus={() => setFocusedSide("local")}
+                      onOpenFolder={onLocalOpenFolder}
+                      onActivate={(f) => uploadFiles([f])}
+                      onAction={uploadFiles}
+                      actionDisabled={!canFolderOps}
+                      onCopyPath={copyLocalPath}
+                      empty={localEmpty}
+                    />
+                  </Panel>
+                  <VHandle />
+                  <Panel defaultSize={50} minSize={15}>
+                    <FilePane
+                      side="remote"
+                      name={active?.name ?? "Remote"}
+                      nameTip={active ? remoteTip(active) : undefined}
+                      path={active ? remoteSegments : []}
+                      pathLabel={remotePathLabel}
+                      onNavigate={onRemoteNavigate}
+                      onUp={goRemoteParent}
+                      canUp={!!remoteSearch || remoteSegments.length > 1 || (!!active?.caps?.virtualBuckets && remoteSegments.length > 0 && !atBucketRoot)}
+                      actions={
                         <button
+                          type="button"
                           onClick={newRemoteFolder}
-                          title="New folder"
+                          disabled={!canFolderOps}
+                          className={ICON_BUTTON}
+                          data-tip="New folder"
                           aria-label="New folder"
-                          className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
                         >
-                          <FolderPlus className="h-3.5 w-3.5" />
+                          <Icon name="new_folder" className="text-[16px]" />
                         </button>
-                      ) : undefined
-                    }
-                  />
-                </Panel>
-              </PanelGroup>
-            </Panel>
-            <HHandle />
-            <Panel defaultSize={28} minSize={5} maxSize={80}>
-              <TransferQueue />
-            </Panel>
-          </PanelGroup>
-        </Panel>
-      </PanelGroup>
+                      }
+                      files={remoteView}
+                      loading={remoteLoading || remoteSearching}
+                      focused={focusedSide === "remote"}
+                      onFocus={() => setFocusedSide("remote")}
+                      onOpenFolder={onRemoteOpenFolder}
+                      onActivate={(f) => downloadFiles([f])}
+                      onAction={downloadFiles}
+                      actionDisabled={!active}
+                      onDelete={deleteRemote}
+                      onCopyPath={copyRemotePath}
+                      onRename={canFolderOps ? renameRemote : undefined}
+                      onDuplicate={canFolderOps ? duplicateRemote : undefined}
+                      canDuplicate={!!active?.caps?.serverSideCopy}
+                      empty={remoteEmpty}
+                    />
+                  </Panel>
+                </PanelGroup>
+              </Panel>
+              <HHandle />
+              <Panel
+                ref={bottomRef}
+                defaultSize={28}
+                minSize={12}
+                maxSize={80}
+                collapsible
+                collapsedSize={bottomCollapsedPct}
+                onCollapse={() => setBottomCollapsed(true)}
+                onExpand={() => setBottomCollapsed(false)}
+              >
+                <BottomPanel
+                  collapsed={bottomCollapsed}
+                  onToggleCollapsed={() => {
+                    const p = bottomRef.current;
+                    if (!p) return;
+                    if (p.isCollapsed()) p.expand();
+                    else p.collapse();
+                  }}
+                />
+              </Panel>
+            </PanelGroup>
+          </Panel>
+        </PanelGroup>
+      )}
 
       <ConnectSheet
         open={connectOpen}
-        onClose={() => setConnectOpen(false)}
+        initial={editing}
+        onClose={() => {
+          setConnectOpen(false);
+          setEditing(null);
+        }}
         onSaved={async (c) => {
           await refresh();
           setSelectedId(c.id);
-          setActiveId(c.id);
+          // A new connection shows as active, as before; an edit keeps the
+          // session as it was.
+          if (!editing) setActiveId(c.id);
           setConnectOpen(false);
-          toast.success("Connection saved", c.name);
+          setEditing(null);
+          toast.success("Connection saved");
         }}
-      />
-
-      <SettingsSheet
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        showHidden={settings.showHidden}
-        // refreshLocal depends on settings.showHidden, so the list reloads automatically.
-        onShowHiddenChange={setSet.setShowHidden}
-        defaultDownloadDir={settings.defaultDownloadDir}
-        onDefaultDownloadDirChange={setSet.setDefaultDownloadDir}
       />
 
       <ConfirmDialog
         open={!!confirm}
         title={confirm?.title ?? ""}
         message={confirm?.message}
-        confirmLabel="Delete"
+        confirmLabel={confirm?.confirmLabel ?? "Delete"}
         danger
         onConfirm={() => confirm?.onConfirm()}
         onCancel={() => setConfirm(null)}
@@ -753,52 +819,13 @@ function Index() {
           connMenu
             ? connMenu.c.id === activeId
               ? [
-                  {
-                    type: "item",
-                    label: "Reconnect",
-                    icon: <Plug className="h-3.5 w-3.5" />,
-                    onClick: () => connectConnection(connMenu.c),
-                  },
-                  {
-                    type: "item",
-                    label: "Disconnect",
-                    icon: <Unplug className="h-3.5 w-3.5" />,
-                    danger: true,
-                    onClick: disconnectConnection,
-                  },
+                  { type: "item", label: "Reconnect", icon: "connect", onClick: () => connectConnection(connMenu.c) },
+                  { type: "item", label: "Disconnect", icon: "disconnect", onClick: disconnectConnection },
                 ]
-              : [
-                  {
-                    type: "item",
-                    label: "Connect",
-                    icon: <Plug className="h-3.5 w-3.5" />,
-                    onClick: () => connectConnection(connMenu.c),
-                  },
-                ]
+              : [{ type: "item", label: "Connect", icon: "connect", onClick: () => connectConnection(connMenu.c) }]
             : []
         }
         onClose={() => setConnMenu(null)}
-      />
-
-      <ContextMenu
-        open={!!uploadMenu}
-        x={uploadMenu?.x ?? 0}
-        y={uploadMenu?.y ?? 0}
-        items={[
-          {
-            type: "item",
-            label: "Upload files…",
-            icon: <FileUp className="h-3.5 w-3.5" />,
-            onClick: () => pickAndUpload(false),
-          },
-          {
-            type: "item",
-            label: "Upload folder…",
-            icon: <FolderUp className="h-3.5 w-3.5" />,
-            onClick: () => pickAndUpload(true),
-          },
-        ]}
-        onClose={() => setUploadMenu(null)}
       />
     </WindowFrame>
   );
@@ -842,7 +869,7 @@ type Candidate = { job: NewTransferJob; isDir: boolean; exists: boolean };
 function queue(jobs: NewTransferJob[]) {
   if (jobs.length === 0) return;
   enqueueTransfers(jobs);
-  toast.info(`Queued ${jobs.length} transfer${jobs.length > 1 ? "s" : ""}`);
+  toast.success(`Queued ${jobs.length} transfer${jobs.length > 1 ? "s" : ""}`);
 }
 
 /** Best-effort remote existence probe; a probe failure means "don't block". */
@@ -950,12 +977,10 @@ function displayRemoteFull(c: Connection, path: string): string {
   return `${proto}://${host}${cleaned}`;
 }
 
-function remoteDescription(c: Connection, path: string): string {
-  if (isS3Family(c.kind)) {
-    if (!path) return `${KIND_LABEL[c.kind]} · all buckets`;
-    return `${KIND_LABEL[c.kind]} · ${path}`;
-  }
-  return `${KIND_LABEL[c.kind]} · ${c.username ?? ""}@${c.host ?? ""}:${path || "/"}`;
+/** The Remote pane name's tooltip: the kind and address ("SFTP deploy@example.com"). */
+function remoteTip(c: Connection): string {
+  if (isS3Family(c.kind)) return [KIND_LABEL[c.kind], c.bucket || c.endpoint || c.region].filter(Boolean).join(" ");
+  return `${KIND_LABEL[c.kind]} ${c.username ? `${c.username}@` : ""}${c.host ?? ""}`;
 }
 
 // ----- Mapping -----
@@ -967,7 +992,7 @@ function objectToFileNode(o: ObjectEntry): FileNode {
     kind: o.kind,
     size: o.size ?? undefined,
     ext,
-    modified: o.modified ? new Date(o.modified).toLocaleString() : "",
+    modifiedAt: o.modified ? Date.parse(o.modified) : undefined,
   };
 }
 
@@ -978,6 +1003,6 @@ function localToFileNode(e: LocalEntry): FileNode {
     kind: e.kind,
     size: e.size ?? undefined,
     ext,
-    modified: e.modified ? new Date(e.modified).toLocaleString() : "",
+    modifiedAt: e.modified ? Date.parse(e.modified) : undefined,
   };
 }
