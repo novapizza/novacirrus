@@ -1,0 +1,69 @@
+# Builds the frontend and checks the Rust side on every push to main and
+# every pull request, on both platforms the release ships. Copied from
+# NovaProxy's ci.yml (2026-12-07) and cut down: NovaCirrus has no linter or
+# tests yet, so this is the type check and `cargo check`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with the `toolchain:` input and release.yml.
+  RUSTUP_TOOLCHAIN: 1.99.1
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+          - name: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      # Pinned to 1.99.1; see release.yml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      # aws-lc-sys assembles with NASM on Windows; see release.yml.
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: ci-${{ matrix.os }}
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # tsc -b && vite build: the type check, and the dist/ folder that
+      # tauri's generate_context! needs before cargo can compile the app.
+      - name: Type-check and build the frontend
+        run: pnpm build
+
+      - name: Cargo check
+        working-directory: src-tauri
+        run: cargo check --locked

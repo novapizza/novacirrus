@@ -47,7 +47,7 @@ pub fn read(id: &str) -> Result<Option<String>> {
             // to an unprotected copy.
             mac::Read::Denied => {
                 return Err(Error::Msg(
-                    "Biometric authentication was cancelled — secret not unlocked".into(),
+                    "Touch ID was cancelled, so the password stayed locked".into(),
                 ))
             }
             // No biometric item, or the biometric keychain isn't usable here →

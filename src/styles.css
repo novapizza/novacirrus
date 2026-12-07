@@ -1,233 +1,238 @@
 @import "tailwindcss" source(none);
 @source ".";
-@import "tw-animate-css";
 
-@custom-variant dark (&:is(.dark *));
+/* Colour roles: Nova Style Guide › Colour (values copied from Lumia's
+   src/index.css). Components use only these roles (bg-toolbar,
+   text-fg-secondary, border-line, bg-accent, text-danger-text…), never raw
+   colours, so both themes come from the two blocks below. Dark is the
+   default; html.light switches (hooks/useTheme.ts). */
+@theme {
+  /* Layers, highest first: elevated, toolbar, content. */
+  --color-background: #131313;
+  --color-content: #0e0e0e;
+  --color-toolbar: #151515;
+  --color-elevated: #1d1d1d;
+  --color-toolbar-hover: #212121;
+  --color-elevated-hover: #282828;
+  --color-hover-overlay: rgba(255, 255, 255, 0.05);
+  --color-scrim: rgba(8, 8, 8, 0.72);
 
-/*
- * Cirrus — a modern macOS-native FTP/SFTP/S3/WebDAV client.
- * Design language: macOS Sonoma/Tahoe — translucent vibrancy,
- * SF-style typography, soft depth, restrained color, blue accent.
- */
+  /* Lines stay see-through so they blend with the fill under them. */
+  --color-line-subtle: rgba(231, 231, 231, 0.07);
+  --color-line: rgba(231, 231, 231, 0.12);
+  --color-line-strong: rgba(231, 231, 231, 0.22);
 
-@theme inline {
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-  --radius-2xl: calc(var(--radius) + 8px);
+  /* Text and icons */
+  --color-fg: #e7e7e7;
+  --color-fg-secondary: #b4b4b4;
+  --color-fg-tertiary: #888888;
+  --color-fg-disabled: #535353;
+  --color-fg-faint: #464646;
 
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --color-card: var(--card);
-  --color-card-foreground: var(--card-foreground);
-  --color-popover: var(--popover);
-  --color-popover-foreground: var(--popover-foreground);
-  --color-primary: var(--primary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-secondary: var(--secondary);
-  --color-secondary-foreground: var(--secondary-foreground);
-  --color-muted: var(--muted);
-  --color-muted-foreground: var(--muted-foreground);
-  --color-accent: var(--accent);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-destructive: var(--destructive);
-  --color-destructive-foreground: var(--destructive-foreground);
-  --color-border: var(--border);
-  --color-input: var(--input);
-  --color-ring: var(--ring);
+  /* Accent: one value in both themes, white on it. */
+  --color-accent: #7440d5;
+  --color-accent-hover: #6931c8;
+  --color-accent-text: var(--color-accent);
+  --color-accent-text-hover: oklch(0.64 0.2 293.5);
+  --color-focus: var(--color-accent);
+  --color-on-accent: #ffffff;
 
-  --color-sidebar: var(--sidebar);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-border: var(--sidebar-border);
+  /* Tooltips: dark in both themes. */
+  --color-tooltip: #1d1d1d;
+  --color-tooltip-ring: #343434;
+  --color-on-tooltip: #ffffff;
 
-  --color-titlebar: var(--titlebar);
-  --color-success: var(--success);
-  --color-warning: var(--warning);
+  /* Status */
+  --color-danger: #db232f;
+  --color-danger-hover: #c91927;
+  --color-on-danger: #ffffff;
+  --color-danger-subtle: #371210;
+  --color-danger-text: #e84b50;
+  --color-danger-text-hover: oklch(0.754 0.154 22.8);
+  --color-warning-subtle: #421e00;
+  --color-warning-text: #e67a2a;
+  --color-warning-text-hover: oklch(0.81 0.122 52.1);
+  --color-warning-line: #421e00;
+  --color-success-subtle: #002712;
+  --color-success-text: #6dd797;
 
-  --font-sans:
-    "SF Pro Text", -apple-system, BlinkMacSystemFont, "Helvetica Neue",
-    "Inter", system-ui, sans-serif;
-  --font-display:
-    "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue",
-    "Inter", system-ui, sans-serif;
-  --font-mono:
-    "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  --font-body: "Manrope", sans-serif;
+
+  /* Radii: Tailwind's scale, capped below the window's corner. */
+  --radius-3xl: 1rem;
+
+  /* No shadows (Nova › Lines and depth): Tailwind's shadow scale is gone,
+     so a stray shadow-* class draws nothing. */
+  --shadow-*: initial;
+  --drop-shadow-*: initial;
 }
 
+html.light {
+  --color-background: #f5f5f5;
+  --color-content: #f0f0f0;
+  --color-toolbar: #f7f7f7;
+  --color-elevated: #ffffff;
+  --color-toolbar-hover: #ececec;
+  --color-elevated-hover: #f4f4f4;
+  --color-hover-overlay: rgba(0, 0, 0, 0.045);
+  --color-scrim: rgba(29, 29, 29, 0.45);
+
+  --color-line-subtle: rgba(29, 29, 29, 0.1);
+  --color-line: rgba(29, 29, 29, 0.14);
+  --color-line-strong: rgba(29, 29, 29, 0.22);
+
+  --color-fg: #1d1d1d;
+  --color-fg-secondary: #575757;
+  --color-fg-tertiary: #6a6a6a;
+  --color-fg-disabled: #b1b1b1;
+  --color-fg-faint: #c1c1c1;
+
+  --color-accent-text-hover: oklch(0.40 0.21 293.5);
+
+  --color-danger: #d41828;
+  --color-danger-hover: #c3001f;
+  --color-danger-subtle: #ffecea;
+  --color-danger-text: #c21725;
+  --color-danger-text-hover: oklch(0.401 0.2 25);
+  --color-warning-subtle: #ffead9;
+  --color-warning-text: #b95a00;
+  --color-warning-text-hover: oklch(0.453 0.147 52.4);
+  --color-warning-line: #e4c9b5;
+  --color-success-subtle: #e0f9e7;
+  --color-success-text: #007742;
+}
+
+/* Values that aren't colour roles, per theme. */
 :root {
-  --radius: 0.75rem;
-
-  /* Light: airy, paper-white with cool grays — Tahoe vibe */
-  --background: oklch(0.985 0.003 240);
-  --foreground: oklch(0.18 0.015 250);
-
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.18 0.015 250);
-  --popover: oklch(0.99 0.003 240);
-  --popover-foreground: oklch(0.18 0.015 250);
-
-  --primary: oklch(0.62 0.19 255);              /* macOS blue */
-  --primary-foreground: oklch(0.99 0.005 240);
-
-  --secondary: oklch(0.96 0.005 240);
-  --secondary-foreground: oklch(0.25 0.015 250);
-
-  --muted: oklch(0.955 0.005 240);
-  --muted-foreground: oklch(0.5 0.015 250);
-
-  --accent: oklch(0.93 0.02 250);
-  --accent-foreground: oklch(0.2 0.02 255);
-
-  --destructive: oklch(0.62 0.22 25);           /* macOS red */
-  --destructive-foreground: oklch(0.99 0 0);
-  --success: oklch(0.7 0.17 145);               /* macOS green */
-  --warning: oklch(0.78 0.16 75);               /* macOS yellow */
-
-  --border: oklch(0.9 0.005 240 / 0.7);
-  --input: oklch(0.93 0.005 240);
-  --ring: oklch(0.62 0.19 255 / 0.5);
-
-  --sidebar: oklch(0.93 0.008 245 / 0.72);
-  --sidebar-foreground: oklch(0.25 0.015 250);
-  --sidebar-accent: oklch(0.62 0.19 255);
-  --sidebar-accent-foreground: oklch(0.99 0.005 240);
-  --sidebar-border: oklch(0.85 0.008 245 / 0.6);
-
-  --titlebar: oklch(0.94 0.006 245 / 0.78);
-
-  /* Vibrancy & depth */
-  --vibrancy-blur: saturate(180%) blur(30px);
-  --shadow-window:
-    0 0 0 0.5px oklch(0 0 0 / 0.18),
-    0 12px 40px -8px oklch(0 0 0 / 0.18),
-    0 30px 80px -20px oklch(0 0 0 / 0.22);
-  --shadow-popover:
-    0 0 0 0.5px oklch(0 0 0 / 0.12),
-    0 8px 24px -4px oklch(0 0 0 / 0.18);
-  --shadow-row-hover: inset 0 0 0 1px oklch(0.62 0.19 255 / 0.12);
-
-  --gradient-desktop:
-    radial-gradient(ellipse at 20% 0%, oklch(0.78 0.13 270 / 0.5), transparent 55%),
-    radial-gradient(ellipse at 100% 30%, oklch(0.82 0.12 200 / 0.5), transparent 55%),
-    radial-gradient(ellipse at 50% 100%, oklch(0.85 0.11 330 / 0.45), transparent 60%),
-    linear-gradient(180deg, oklch(0.92 0.04 260), oklch(0.88 0.05 240));
-
-  --gradient-titlebar:
-    linear-gradient(180deg, oklch(1 0 0 / 0.55), oklch(1 0 0 / 0.25));
+  --selection-ring: 1px;
+  --tag-mix: 20%;
+  --toggle-knob-off: var(--color-fg-secondary);
+  --toggle-knob-off-hover: var(--color-fg);
+}
+html.light {
+  --selection-ring: 1.5px;
+  --tag-mix: 12%;
+  --toggle-knob-off: var(--color-fg-tertiary);
+  --toggle-knob-off-hover: var(--color-fg-secondary);
 }
 
-.dark {
-  --background: oklch(0.18 0.012 250);
-  --foreground: oklch(0.96 0.005 240);
+/* Native widgets (selects, scroll bars) in the app's theme. */
+html { color-scheme: dark; }
+html.light { color-scheme: light; }
 
-  --card: oklch(0.22 0.014 250);
-  --card-foreground: oklch(0.96 0.005 240);
-  --popover: oklch(0.24 0.014 250);
-  --popover-foreground: oklch(0.96 0.005 240);
+html, body, #root { height: 100%; overflow: hidden; }
 
-  --primary: oklch(0.7 0.17 255);
-  --primary-foreground: oklch(0.12 0.01 250);
+body {
+  font-family: var(--font-body);
+  font-size: 12px;
+  background: var(--color-background);
+  color: var(--color-fg);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
 
-  --secondary: oklch(0.27 0.014 250);
-  --secondary-foreground: oklch(0.95 0.005 240);
-
-  --muted: oklch(0.26 0.014 250);
-  --muted-foreground: oklch(0.7 0.012 245);
-
-  --accent: oklch(0.32 0.025 255);
-  --accent-foreground: oklch(0.97 0.005 240);
-
-  --destructive: oklch(0.68 0.22 25);
-  --destructive-foreground: oklch(0.99 0 0);
-  --success: oklch(0.74 0.17 145);
-  --warning: oklch(0.82 0.16 80);
-
-  --border: oklch(1 0 0 / 0.08);
-  --input: oklch(1 0 0 / 0.1);
-  --ring: oklch(0.7 0.17 255 / 0.55);
-
-  --sidebar: oklch(0.2 0.013 250 / 0.72);
-  --sidebar-foreground: oklch(0.92 0.005 240);
-  --sidebar-accent: oklch(0.7 0.17 255);
-  --sidebar-accent-foreground: oklch(0.12 0.01 250);
-  --sidebar-border: oklch(1 0 0 / 0.06);
-
-  --titlebar: oklch(0.2 0.013 250 / 0.7);
-
-  --shadow-window:
-    0 0 0 0.5px oklch(1 0 0 / 0.08),
-    0 12px 40px -8px oklch(0 0 0 / 0.55),
-    0 30px 80px -20px oklch(0 0 0 / 0.6);
-  --shadow-popover:
-    0 0 0 0.5px oklch(1 0 0 / 0.06),
-    0 8px 24px -4px oklch(0 0 0 / 0.5);
-
-  --gradient-desktop:
-    radial-gradient(ellipse at 20% 0%, oklch(0.45 0.18 280 / 0.65), transparent 55%),
-    radial-gradient(ellipse at 100% 20%, oklch(0.4 0.18 220 / 0.6), transparent 55%),
-    radial-gradient(ellipse at 50% 100%, oklch(0.42 0.16 320 / 0.55), transparent 60%),
-    linear-gradient(180deg, oklch(0.16 0.02 260), oklch(0.13 0.02 250));
-
-  --gradient-titlebar:
-    linear-gradient(180deg, oklch(1 0 0 / 0.06), oklch(1 0 0 / 0.02));
+select option {
+  background-color: var(--color-elevated);
+  color: var(--color-fg);
 }
 
 @layer base {
-  * {
-    border-color: var(--color-border);
+  /* The arrow on every control (Nova › Tooltips and cursors); a link to a
+     web page opts into the pointing hand with cursor-pointer. */
+  a, button, [role="button"], select, summary, label,
+  input[type="checkbox"], input[type="radio"], input[type="color"], input[type="range"] {
+    cursor: default;
   }
+  a, img { -webkit-user-drag: none; }
 
-  html, body, #root {
-    height: 100%;
+  /* Keyboard focus: one ring for every control, drawn inside its edge. */
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: -2px;
   }
-
-  body {
-    background: var(--gradient-desktop);
-    background-attachment: fixed;
-    color: var(--color-foreground);
-    font-family: var(--font-sans);
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    font-feature-settings: "cv11", "ss01", "ss03";
-    letter-spacing: -0.005em;
-  }
+  /* A select opened with the mouse shows no ring (lib/focus.ts marks it). */
+  select[data-mouse-focus]:focus-visible { outline: none; }
 }
 
-@layer utilities {
-  .vibrancy {
-    backdrop-filter: var(--vibrancy-blur);
-    -webkit-backdrop-filter: var(--vibrancy-blur);
-  }
+/* System scroll bars (Nova › Scrolling): no ::-webkit-scrollbar styling, so
+   macOS keeps its overlay bar. Only the thumb colour. */
+html { scrollbar-color: var(--color-line) transparent; }
 
-  .titlebar-bg {
-    background: var(--gradient-titlebar), var(--titlebar);
-    backdrop-filter: var(--vibrancy-blur);
-    -webkit-backdrop-filter: var(--vibrancy-blur);
-  }
-
-  .sidebar-bg {
-    background: var(--color-sidebar);
-    backdrop-filter: var(--vibrancy-blur);
-    -webkit-backdrop-filter: var(--vibrancy-blur);
-  }
-
-  .window-shadow { box-shadow: var(--shadow-window); }
-  .popover-shadow { box-shadow: var(--shadow-popover); }
-
-  .scrollbar-mac::-webkit-scrollbar { width: 10px; height: 10px; }
-  .scrollbar-mac::-webkit-scrollbar-thumb {
-    background: oklch(from var(--foreground) l c h / 0.18);
-    border: 2px solid transparent;
-    background-clip: padding-box;
-    border-radius: 999px;
-  }
-  .scrollbar-mac::-webkit-scrollbar-thumb:hover {
-    background: oklch(from var(--foreground) l c h / 0.32);
-    background-clip: padding-box;
-    border: 2px solid transparent;
-  }
-  .scrollbar-mac::-webkit-scrollbar-track { background: transparent; }
+/* Icons (components/Icon.tsx): one line width in screen pixels at every
+   size. 1px at 14 / 16 / 20px, 1.25px at 24px, plus 0.35px for dark icons
+   on light grounds. */
+:root {
+  --icon-stroke: 1.25px;
+  --icon-stroke-sm: 1px;
+  --icon-stroke-boost: 0.35px;
+  --icon-stroke-dark-ink: calc(var(--icon-stroke) + var(--icon-stroke-boost));
+  --icon-stroke-sm-dark-ink: calc(var(--icon-stroke-sm) + var(--icon-stroke-boost));
 }
+.icon { stroke-width: var(--icon-line, var(--icon-stroke)); }
+.icon:is(.text-\[14px\], .text-\[16px\], .text-\[20px\]) { stroke-width: var(--icon-line-sm, var(--icon-stroke-sm)); }
+.icon * { vector-effect: non-scaling-stroke; }
+html.light { --icon-line: var(--icon-stroke-dark-ink); --icon-line-sm: var(--icon-stroke-sm-dark-ink); }
+html.light :is(.text-on-accent, .text-on-danger, .text-white) { --icon-line: var(--icon-stroke); --icon-line-sm: var(--icon-stroke-sm); }
+
+/* Bar edges (Nova › Lines and depth): a 1px line inside the bar that stops
+   1px short of each side, so it never stacks on the window's own outline. */
+.edge-b, .edge-t {
+  background-image: linear-gradient(var(--color-line), var(--color-line));
+  background-size: calc(100% - 2px) 1px;
+  background-repeat: no-repeat;
+}
+.edge-b { background-position: center bottom; }
+.edge-t { background-position: center top; }
+
+/* Window drag regions: bars and page headers move the window; controls
+   inside stay clickable. */
+.app-drag { -webkit-app-region: drag; }
+.app-drag :is(button, a, input, select, textarea, label, [role="button"]) { -webkit-app-region: no-drag; }
+
+/* A row's hover layer, inside its edge, instant. It goes while the pointer
+   is on one of the row's buttons, so only the button shows a hover. */
+.hover-overlay { position: relative; }
+.hover-overlay:not(:disabled):not([aria-disabled="true"]):hover::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  background: var(--color-hover-overlay);
+  pointer-events: none;
+}
+.hover-overlay-md::after { border-radius: 5px !important; }
+/* Touching rows in a dense list (file panes): a square layer. */
+.hover-overlay-square::after { border-radius: 0 !important; }
+.hover-overlay-inset::after { inset: 1px; border-radius: 7px; z-index: 20; }
+.hover-overlay-inset:has(button:hover)::after { content: none !important; }
+
+/* Motion: only Nova's list (Toasts, Segmented, Toggle), all off under
+   reduced motion. */
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(calc(-100% - 8px)); }
+  to { opacity: 1; transform: none; }
+}
+.toast-in { animation: toast-in 200ms cubic-bezier(0.2, 0, 0, 1) both; }
+@keyframes toast-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.toast-out { animation: toast-out 300ms cubic-bezier(0.2, 0, 0, 1) both; }
+.segmented-pill-slide {
+  transition: transform 160ms cubic-bezier(0.2, 0, 0, 1), width 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+.segmented-clip-slide { transition: clip-path 160ms cubic-bezier(0.2, 0, 0, 1); }
+.toggle-knob-slide { transition: transform 160ms cubic-bezier(0.2, 0, 0, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .toast-in, .toast-out { animation: none; }
+  .segmented-pill-slide, .segmented-clip-slide, .toggle-knob-slide { transition: none; }
+}
+
+
+/* Tauri marks drag regions with data-tauri-drag-region (lib/cirrus/ipc.ts
+   moves the window); the class only documents it in markup. */
+
+/* A meter (Transfers, Nova's slider track without its knob): 4px line-strong,
+   the done part in its colour, no motion. */
+.meter { height: 4px; border-radius: 9999px; background: var(--color-line-strong); overflow: hidden; }
+.meter > span { display: block; height: 100%; border-radius: 9999px; }

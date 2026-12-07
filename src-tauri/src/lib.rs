@@ -15,18 +15,26 @@ mod transfers;
 use std::sync::Arc;
 use tauri::Manager;
 
-#[cfg(target_os = "macos")]
-use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-
-#[cfg(target_os = "windows")]
-use window_vibrancy::apply_mica;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    // The updater's feed URL and public key exist only in release builds: the
+    // release workflow writes them into tauri.updater.conf.json. The plugin
+    // refuses to start without them, so a dev build skips it and Settings ›
+    // About says updates come with installed releases.
+    let context = tauri::generate_context!();
+    let updater_configured = context.config().plugins.0.contains_key("updater");
+
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_process::init());
+    if updater_configured {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    builder
         .setup(|app| {
             // Install rustls' default CryptoProvider once at startup (FTPS, S3 TLS).
             let _ = rustls::crypto::ring::default_provider().install_default();
@@ -48,20 +56,6 @@ pub fn run() {
             // SFTP host keys persist next to connections.json (dir created by
             // Store::load above).
             sftp::init_known_hosts(&app.path().app_config_dir()?);
-
-            let window = app.get_webview_window("main").expect("main window");
-
-            #[cfg(target_os = "macos")]
-            apply_vibrancy(
-                &window,
-                NSVisualEffectMaterial::HudWindow,
-                Some(NSVisualEffectState::Active),
-                Some(12.0),
-            )
-            .ok();
-
-            #[cfg(target_os = "windows")]
-            apply_mica(&window, None).ok();
 
             Ok(())
         })
@@ -92,6 +86,6 @@ pub fn run() {
             commands::window_minimize,
             commands::window_toggle_maximize,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

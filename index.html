@@ -3,7 +3,32 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Novacirrus</title>
+    <title>NovaCirrus</title>
+    <script>
+      // The saved theme before the first paint, so a light window never
+      // flashes dark (from NovaFinder's index.html). First launch: take the
+      // Mac's appearance once and save it. hooks/use-theme.ts owns it after.
+      (function () {
+        var t = null
+        try { t = localStorage.getItem('nova-theme') } catch (e) {}
+        if (t !== 'light' && t !== 'dark') {
+          var old = null
+          try { old = localStorage.getItem('cirrus-theme') } catch (e) {}
+          t = old === 'light' || old === 'dark' ? old
+            : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+          try { localStorage.setItem('nova-theme', t) } catch (e) {}
+        }
+        if (t === 'light') document.documentElement.classList.add('light')
+        // The custom theme picks' CSS (Settings › Appearance), so nobody
+        // sees the default purple first. hooks/use-theme-picks.ts writes it.
+        var css = ''
+        try { css = localStorage.getItem('nova-theme-css') || '' } catch (e) {}
+        var style = document.createElement('style')
+        style.id = 'nova-theme'
+        style.textContent = css
+        document.head.appendChild(style)
+      })()
+    </script>
   </head>
 
   <body>
