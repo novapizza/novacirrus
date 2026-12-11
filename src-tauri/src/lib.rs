@@ -2,6 +2,7 @@ mod commands;
 mod connections;
 mod error;
 mod ftp;
+mod interface_size;
 mod localfs;
 mod logging;
 mod remote;
@@ -57,7 +58,42 @@ pub fn run() {
             // Store::load above).
             sftp::init_known_hosts(&app.path().app_config_dir()?);
 
+            // Interface size: read before the window exists, so it opens
+            // at the saved size (tauri.conf's window has "create": false).
+            app.manage(interface_size::InterfaceSize::load(app.path().app_config_dir()?));
+            #[cfg(target_os = "macos")]
+            {
+                // Tauri's default menu, with the size in View.
+                use tauri::menu::{Menu, MenuItemKind, PredefinedMenuItem};
+                let handle = app.handle();
+                let menu = Menu::default(handle)?;
+                let [reset, bigger, smaller] = interface_size::menu_items(handle)?;
+                for item in menu.items()? {
+                    if let MenuItemKind::Submenu(sub) = item {
+                        if sub.text()? == "View" {
+                            let line = PredefinedMenuItem::separator(handle)?;
+                            sub.insert_items(&[&reset, &bigger, &smaller, &line], 0)?;
+                        }
+                    }
+                }
+                app.set_menu(menu)?;
+            }
+            interface_size::build_window(app.handle(), "main")?;
+
             Ok(())
+        })
+        .on_window_event(interface_size::on_window_event)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            interface_size::MENU_RESET => {
+                interface_size::step(app, 0);
+            }
+            interface_size::MENU_IN => {
+                interface_size::step(app, 1);
+            }
+            interface_size::MENU_OUT => {
+                interface_size::step(app, -1);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_connections,
@@ -85,6 +121,9 @@ pub fn run() {
             commands::window_close,
             commands::window_minimize,
             commands::window_toggle_maximize,
+            interface_size::interface_size_get,
+            interface_size::interface_size_set,
+            interface_size::interface_size_step,
         ])
         .run(context)
         .expect("error while running tauri application");

@@ -9,12 +9,14 @@ import {
   type Theme, type ThemePicks,
 } from "@/shared/theme-colors";
 import { useSettings } from "@/lib/cirrus/settings";
+import { INTERFACE_SIZES, setInterfaceSize, useInterfaceSize } from "@/lib/cirrus/interface-size";
 import { ResetButton } from "./ResetButton";
 
 /* Settings › Appearance: Nova's Custom themes, copied from NovaFinder's
    AppearancePage (NovaFinder/src/renderer/components/SettingsPage.tsx). An
    accent for both modes, then the base of the mode on screen. Light or dark
-   stays on the top bar's moon / sun unless that button is hidden. */
+   stays on the top bar's moon / sun unless that button is hidden. Last,
+   the interface size (lib/cirrus/interface-size.ts). */
 
 const named = (values: string[]) => values.map((value, i) => ({ value, name: PRESET_NAMES[i] }));
 const ACCENT_SWATCHES = named(ACCENT_PRESETS);
@@ -22,11 +24,13 @@ const LIGHT_BASE_SWATCHES = named(LIGHT_BASE_PRESETS);
 const DARK_BASE_SWATCHES = named(DARK_BASE_PRESETS);
 const clampLight = (hex: string) => clampBase(hex, "light");
 const clampDark = (hex: string) => clampBase(hex, "dark");
+const SIZE_OPTIONS = INTERFACE_SIZES.map((z) => ({ key: String(z), label: `${Math.round(z * 100)}%` }));
 
 export function AppearanceSection() {
   const { theme, setTheme } = useTheme();
   const [settings, set] = useSettings();
   const picks = useThemePicks();
+  const size = useInterfaceSize();
 
   // Saved raw; the window restyles. A base for the mode that isn't showing
   // never switches the mode.
@@ -112,6 +116,12 @@ export function AppearanceSection() {
           </div>
         </Row>
       )}
+      <Row label="Choose interface size" description="Makes text, icons and controls larger.">
+        <div className="flex items-center gap-3 flex-shrink-0">
+          {size !== 1 && <ResetButton what="interface size" onClick={() => setInterfaceSize(1)} />}
+          <Segmented value={String(size)} onChange={(k) => setInterfaceSize(Number(k))} options={SIZE_OPTIONS} />
+        </div>
+      </Row>
     </Group>
   );
 }

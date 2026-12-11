@@ -12,6 +12,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "NovaCirrus",
         "width": 1280,
         "height": 840,
@@ -21,11 +23,8 @@
         "transparent": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "trafficLightPosition": {
-          "x": 20,
-          "y": 28
-        },
-        "backgroundColor": "#131313"
+        "backgroundColor": "#131313",
+        "zoomHotkeysEnabled": false
       }
     ],
     "security": {
