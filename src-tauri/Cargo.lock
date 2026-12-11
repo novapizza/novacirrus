@@ -3785,6 +3785,7 @@ dependencies = [
  "futures",
  "keyring",
  "log",
+ "objc2-app-kit",
  "parking_lot",
  "russh",
  "russh-sftp",

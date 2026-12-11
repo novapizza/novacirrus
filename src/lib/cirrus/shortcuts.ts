@@ -66,6 +66,10 @@ export const FIXED_KEYS: readonly { label: string; combo: Combo }[] = [
   { label: "Select all", combo: "Mod+A" },
   { label: "Delete", combo: "Mod+Backspace" },
   { label: "Close", combo: "Escape" },
+  // Interface size (lib/cirrus/interface-size.ts), also in the View menu.
+  { label: "Zoom in", combo: "Mod+=" },
+  { label: "Zoom out", combo: "Mod+-" },
+  { label: "Reset zoom", combo: "Mod+0" },
   ...SHORTCUTS.flatMap((a) => (a.extra ?? []).map((combo) => ({ label: a.label, combo }))),
 ];
 
@@ -353,6 +357,9 @@ function fixedOwner(combo: Combo): string | null {
   if (["Up", "Down", "Left", "Right", "Home", "End"].includes(key) && !cmd && !p.alt && !p.meta) {
     return "Move selection";
   }
+  if (cmd && !p.alt && !p.meta && key === "=") return "Zoom in";
+  if (onlyCmd && key === "-") return "Zoom out";
+  if (onlyCmd && key === "0") return "Reset zoom";
   if (onlyCmd && key === "C") return "Copy";
   if (onlyCmd && key === "X") return "Cut";
   if (onlyCmd && key === "V") return "Paste";

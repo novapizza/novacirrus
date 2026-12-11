@@ -2,13 +2,16 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "NovaCirrus",
         "width": 1280,
         "height": 840,
         "minWidth": 960,
         "minHeight": 600,
         "decorations": false,
-        "backgroundColor": "#131313"
+        "backgroundColor": "#131313",
+        "zoomHotkeysEnabled": false
       }
     ]
   }

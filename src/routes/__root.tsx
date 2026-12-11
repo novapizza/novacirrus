@@ -4,6 +4,7 @@ import { TooltipLayer } from "@/components/nova/TooltipLayer";
 import { Icon } from "@/components/nova/Icon";
 import { ACCENT_BUTTON } from "@/components/nova/button-classes";
 import { useNativeFocus } from "@/hooks/use-native-focus";
+import { useInterfaceSizeKeys } from "@/lib/cirrus/interface-size";
 import { errText } from "@/lib/cirrus/errors";
 
 export const Route = createRootRoute({
@@ -14,6 +15,7 @@ export const Route = createRootRoute({
 
 function Root() {
   useNativeFocus();
+  useInterfaceSizeKeys();
   return (
     <>
       <Outlet />
